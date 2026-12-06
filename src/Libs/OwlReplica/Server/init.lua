@@ -1,354 +1,321 @@
+--!strict
 --[[
 				OwlReplica - Server
-				This is a Replica rewrite
-				Made with <3 by Dev_Abrahel | dc: ._morax6_.
+				Made with <3 by Dev_Abrahel
 --]]
 
 -- > // Variables \\ < --
 
+local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
-local Players = game:getService("Players")
-local NameSpace = "OwlKnit_Replica"
 
 --
 
 local Comm = require(script.Parent.Parent.Comm)
-local Types = require(script.Parent.Types)
 local PathUtils = require(script.Parent.PathUtils)
-
---
-
-local ServerComm = Comm.ServerComm.new(script.Parent, NameSpace)
-local SigOwlReplicaCreated = ServerComm:CreateSignal("OwlReplicaCreated")
-local SigOwlReplicaMutation = ServerComm:CreateSignal("OwlReplicaMutation")
-local SigOwlReplicaDestroyed = ServerComm:CreateSignal("OwlReplicaDestroyed")
-local SigRequestData = ServerComm:CreateSignal("RequestData")
-
---
-
-local next_id = 0
-local owlreplicas: {[number]: any} = {}
-local playersready: {[Player]: boolean} = {}
-local dirty_replicas: { [number]: any } = {}
-local network_heartbeat_conn: RBXScriptConnection? = nil
-
---
-
-local OwlReplicaServer = {}
-OwlReplicaServer.__index = OwlReplicaServer
-
--- > // Types \\ < --
+local ReplicaCore = require(script.Parent.ReplicaCore)
+local Types = require(script.Parent.Types)
+local OwlProfiler = require(script.Parent.Parent.Parent.Owl.OwlProfiler)
 
 type Path = Types.Path
-type OwlReplica<T, A, TagT> = Types.OwlReplica<T, A, TagT>
-type OwlReplicaParams<T, A, TagT> = Types.OwlReplicaParams<T, A, TagT>
-type MutationBatch = Types.MutationBatch
+type MutationEntry = Types.MutationEntry
 
--- > // Func : Send Batch \\ < --
+--
 
-local function sendBatch(internal, player: Player, batch: MutationBatch)
-	SigOwlReplicaMutation:Fire(player, batch)
+local Namespace = "OwlKnit_Replica"
+local ServerComm = Comm.ServerComm.new(script.Parent, Namespace)
+local PacketSignal = ServerComm:CreateSignal("Packet")
+local RequestSignal = ServerComm:CreateSignal("RequestData")
+
+--
+
+local OwlReplicaServer = setmetatable({}, {__index = ReplicaCore.Base})
+OwlReplicaServer.__index = OwlReplicaServer
+
+-- > // States \\ < --
+
+local _nextId = 0
+local _replicas: {[number]: any} = {}
+local _roots: {[number]: any} = {}
+local _ready: {[Player]: boolean} = {}
+local _outbox: {[Player]: {Types.Message}} = {}
+local _flushConnection: RBXScriptConnection? = nil
+
+-- > // Func : Deep Copy \\ < --
+
+local function deepCopy(value: any): any
+	if type(value) ~= "table" then
+		return value
+	end
+
+	local copy = {}
+
+	for key, item in pairs(value) do
+		copy[deepCopy(key)] = deepCopy(item)
+	end
+
+	return copy
 end
 
--- > // Func : Network Mutation \\ < --
+-- > // Funcs : Outbox \\ < --
 
-local function flushNetworkMutations()
-	for id, internal in dirty_replicas do
-		local pending = internal.pending_network_mutations
-
-		if #pending > 0 then
-			local batch: MutationBatch = { Id = id, Mutations = pending }
-			internal.pending_network_mutations = {}
-
-			if internal.scope == "Everyone" then
-				SigOwlReplicaMutation:FireAll(batch)
-			elseif internal.scope == "Selective" then
-				for player in internal.replicated_for do
-					if playersready[player] then
-						sendBatch(internal, player, batch)
-					end
-				end
+local function flush()
+	for plr, messages in pairs(_outbox) do
+		if plr.Parent then
+			if OwlProfiler.IsRecording() then
+				OwlProfiler.Record("OwlReplica.Packet", "Replica", "Out", OwlProfiler.EstimateSize(messages))
 			end
-		end
 
-		dirty_replicas[id] = nil
+			PacketSignal:Fire(plr, messages)
+		end
 	end
 
-	if network_heartbeat_conn then
-		network_heartbeat_conn:Disconnect()
-		network_heartbeat_conn = nil
+	table.clear(_outbox)
+
+	if _flushConnection then
+		_flushConnection:Disconnect()
+		_flushConnection = nil
 	end
 end
 
--- > // Func : Queue Mutation \\ < --
+--
 
-local function queueMutation(internal, entry: Types.MutationEntry)
-	if internal.scope == "None" then
+local function send(plr: Player, message: Types.Message)
+	local box = _outbox[plr]
+
+	if not box then
+		box = {}
+		_outbox[plr] = box
+	end
+
+	table.insert(box, message)
+
+	if not _flushConnection then
+		_flushConnection = RunService.Heartbeat:Connect(flush)
+	end
+end
+
+-- > // Funcs : Creation \\ < --
+
+local function snapshot(replica: any): any
+	local internal = replica._internal
+
+	if internal.SnapshotVersion ~= internal.Version then
+		internal.Snapshot = deepCopy(replica.Data)
+		internal.SnapshotVersion = internal.Version
+	end
+
+	return internal.Snapshot
+end
+
+--
+
+local function sendCreation(plr: Player, replica: any)
+	send(plr, {
+		T = "C",
+		R = {
+			Id = replica.Id,
+			Token = replica.Token,
+			Tags = deepCopy(replica.Tags),
+			Data = snapshot(replica),
+			ParentId = if replica.Parent then replica.Parent.Id else nil,
+		},
+	})
+
+	for _, child in ipairs(replica.Children) do
+		sendCreation(plr, child)
+	end
+end
+
+-- > // Funcs : Audience \\ < --
+
+local function inAudience(root: any, plr: Player): boolean
+	local internal = root._internal
+
+	if not _ready[plr] or internal.Excluded[plr] then
+		return false
+	end
+
+	if internal.Scope == "Everyone" then
+		return true
+	end
+
+	return internal.Scope == "Selective" and internal.Selected[plr] == true
+end
+
+--
+
+local function sync(root: any, plr: Player)
+	local internal = root._internal
+	local wanted = inAudience(root, plr)
+	local known = internal.Known[plr] == true
+
+	if wanted and not known then
+		internal.Known[plr] = true
+		sendCreation(plr, root)
+	elseif known and not wanted then
+		internal.Known[plr] = nil
+		send(plr, {T = "D", Id = root.Id})
+	end
+end
+
+--
+
+local function broadcast(replica: any, message: Types.Message)
+	for plr in pairs(replica._internal.Root._internal.Known) do
+		send(plr, message)
+	end
+end
+
+--
+
+local function sortedRoots(): {any}
+	local roots = {}
+
+	for _, root in pairs(_roots) do
+		table.insert(roots, root)
+	end
+
+	table.sort(roots, function(a, b)
+		return a.Id < b.Id
+	end)
+
+	return roots
+end
+
+-- > // Players \\ < --
+
+RequestSignal:Connect(function(plr: Player)
+	if _ready[plr] then
 		return
 	end
 
-	table.insert(internal.pending_network_mutations, entry)
-	dirty_replicas[internal.public.Id] = internal
+	_ready[plr] = true
 
-	if not network_heartbeat_conn then
-		network_heartbeat_conn = RunService.Heartbeat:Connect(flushNetworkMutations)
-	end
-end
-
--- > // Func : New Event bus \\ < --
-
-local function newEventBus()
-    local listeners: {(...any) -> ()} = {}
-
-    return {
-		Connect = function(_self, fn)
-			table.insert(listeners, fn)
-
-			return function()
-				local idx = table.find(listeners, fn)
-
-				if idx then
-					table.remove(listeners, idx)
-				end
-			end
-		end,
-
-		Fire = function(_self, ...)
-			for _, fn in listeners do
-				task.spawn(fn, ...)
-			end
-		end,
-	}
-end
-
--- > // Func : New Path Reg \\ < --
-
-local function newPathListenerRegistry()
-	local by_key: {[string]: {(...any) -> ()}} = {}
-
-	return {
-		Add = function(_self, path: Path, listener: (...any) -> ())
-			local key = PathUtils.ToKey(path)
-			by_key[key] = by_key[key] or {}
-
-			table.insert(by_key[key], listener)
-
-			return function()
-				local list = by_key[key]
-
-				if list then
-					local idx = table.find(list, listener)
-
-					if idx then
-						table.remove(list, idx)
-					end
-				end
-			end
-		end,
-
-		FireExact = function(_self, path: Path, ...: any)
-			local listeners = by_key[PathUtils.ToKey(path)]
-
-			if listeners then
-				for _, fn in listeners do
-					task.spawn(fn, ...)
-				end
-			end
-		end,
-
-		FireBubbled = function(_self, path: Path, args: {any}, extra_args: {any}?)
-			for _, key in PathUtils.PrefixKeys(path) do
-				local listeners = by_key[key]
-
-				if listeners then
-					for _, fn in listeners do
-						if extra_args then
-							task.spawn(fn, table.unpack(args), table.unpack(extra_args))
-						else
-							task.spawn(fn, table.unpack(args))
-						end
-					end
-				end
-			end
-		end,
-	}
-end
-
--- > // Func : Should Replicate To \\ < --
-
-local function shouldReplicateTo(internal, plr: Player): boolean
-	if internal.scope == "Everyone" then
-		return true
-	elseif internal.scope == "Selective" then
-		return internal.replicated_for[plr] == true
-	end
-
-	return false
-end
-
--- > // Func : Send Creation \\ < --
-
-local function sendCreation(internal, plr: Player)
-	SigOwlReplicaCreated:Fire(plr, {
-		Id = internal.public.Id,
-		Token = internal.public.Token,
-		Data = internal.public.Data,
-		ParentId = internal.public.Parent and (internal.public.Parent :: any).Id or nil,
-	} :: Types.CreationPayload)
-end
-
--- > // Funcs : Connect/Disconnect \\ < --
-
-SigRequestData:Connect(function(plr: Player)
-	playersready[plr] = true
-
-	for _, internal in owlreplicas do
-		if shouldReplicateTo(internal, plr) then
-			sendCreation(internal, plr)
-		end
+	for _, root in ipairs(sortedRoots()) do
+		sync(root, plr)
 	end
 end)
 
 Players.PlayerRemoving:Connect(function(plr: Player)
-	playersready[plr] = nil
+	_ready[plr] = nil
+	_outbox[plr] = nil
 
-	for _, internal in owlreplicas do
-		internal.replicated_for[plr] = nil
+	for _, root in pairs(_roots) do
+		local internal = root._internal
+		internal.Known[plr] = nil
+		internal.Selected[plr] = nil
+		internal.Excluded[plr] = nil
 	end
 end)
 
--- > // Funcs : Helpers \\ < --
-
-local DefaultComparator = function(old_value, new_value)
-	return old_value ~= new_value
-end
-
---
-
-local function recordChange(internal, path: Path, old_value: any, new_value: any)
-	if #internal.full_change_listeners == 0 then
-		return
-	end
-
-	table.insert(internal.pending_changes, {Path = path, OldValue = old_value, NewValue = new_value})
-end
-
---
-
-local function flushFullChangeListeners(internal)
-	if #internal.pending_changes == 0 then
-		return
-	end
-
-	local changes = internal.pending_changes
-	internal.pending_changes = {}
-
-	for _, entry in internal.full_change_listeners do
-		local filtered = {}
-
-		for _, change in changes do
-			if entry.comparator(change.OldValue, change.NewValue) then
-				table.insert(filtered, change)
-			end
-		end
-
-		if #filtered > 0 then
-			task.spawn(entry.listener, internal.public.Data, filtered)
-		end
-	end
-end
-
 -- > // Func : New \\ < --
 
-function OwlReplicaServer.New<T, A, TagT>(params: OwlReplicaParams<T, A, TagT>): OwlReplica<T, A, TagT>
-	next_id += 1
-	local id = next_id
+function OwlReplicaServer.New<T>(params: Types.OwlReplicaParams<T>): any
+	assert(type(params) == "table", "[OwlReplica] New expects a params table.")
+	assert(type(params.Token) == "string" and #params.Token > 0, "[OwlReplica] Token must be a non empty string.")
+	assert(type(params.Data) == "table", "[OwlReplica] Data must be a table.")
+	assert(params.Tags == nil or type(params.Tags) == "table", "[OwlReplica] Tags must be a table.")
+	assert(params.Actions == nil or type(params.Actions) == "table", "[OwlReplica] Actions must be a table of functions.")
 
-	local internal = {
-		scope = "None" :: Types.ReplicationScope,
-		replicated_for = {} :: {[Player]: boolean},
-		cleanup_tasks = {} :: {any},
-		change_listeners = newPathListenerRegistry(),
-		array_insert_listeners = newPathListenerRegistry(),
-		array_set_listeners = newPathListenerRegistry(),
-		array_remove_listeners = newPathListenerRegistry(),
-		write_listeners = {} :: {[string]: {(...any) -> ()}},
-		pending_network_mutations = {} :: {Types.MutationEntry},
-		pending_changes = {} :: { any },
-		full_change_listeners = {} :: {{listener: (any, any) -> (), comparator: (any, any) -> boolean}},
-		heartbeat_conn = nil :: RBXScriptConnection?,
-		destroy_bus = newEventBus(),
-		action_impls = params.Actions or {},
-	}
+	local parent = params.Parent
+
+	if parent ~= nil then
+		assert(getmetatable(parent :: any) == OwlReplicaServer, "[OwlReplica] Parent must be a server replica.")
+		assert(not (parent :: any)._internal.Destroyed, "[OwlReplica] Parent is destroyed.")
+	end
+
+	_nextId += 1
+
+	local internal = ReplicaCore.NewInternal()
+	internal.Scope = "None" :: Types.ReplicationScope
+	internal.Selected = {} :: {[Player]: boolean}
+	internal.Excluded = {} :: {[Player]: boolean}
+	internal.Known = {} :: {[Player]: boolean}
+	internal.Version = 0
+	internal.SnapshotVersion = -1
+	internal.Snapshot = nil
+	internal.ActionImpls = params.Actions or {}
 
 	local self = setmetatable({
-		Id = id,
+		Id = _nextId,
 		Token = params.Token,
 		Tags = params.Tags or {},
 		Data = params.Data,
-		Parent = params.Parent,
+		Parent = parent,
 		Children = {},
-		Actions = {} :: any,
-	}, OwlReplicaServer) :: any
+		Actions = {},
+		_internal = internal,
+	}, OwlReplicaServer)
 
-	internal.public = self
-	self._internal = internal
+	internal.Root = if parent then (parent :: any)._internal.Root else self
 
-	for action_name, impl in internal.action_impls do
-		self.Actions[action_name] = function(...: any)
-			impl(self, ...)
-
-			local listeners = internal.write_listeners[action_name]
-			if listeners then
-				for _, fn in listeners do
-					task.spawn(fn, ...)
-				end
-			end
+	for actionName in pairs(internal.ActionImpls) do
+		self.Actions[actionName] = function(...: any)
+			self:Write(actionName, ...)
 		end
 	end
 
-	owlreplicas[id] = internal
+	_replicas[self.Id] = self
 
-	if params.Parent then
-		table.insert((params.Parent :: any).Children, self)
+	if parent then
+		table.insert(parent.Children, self)
+
+		for plr in pairs(internal.Root._internal.Known) do
+			sendCreation(plr, self)
+		end
+	else
+		_roots[self.Id] = self
 	end
 
 	return self
 end
 
--- > // Funcs : Replications \\ < --
+-- > // Funcs : Replication \\ < --
+
+local function assertRoot(self: any, method: string)
+	assert(not self._internal.Destroyed, ("[OwlReplica] %s: the replica is destroyed."):format(method))
+
+	if self.Parent ~= nil then
+		error(("[OwlReplica] %s: a child replica follows its parent's replication."):format(method), 3)
+	end
+end
+
+--
 
 function OwlReplicaServer:Replicate()
-	local internal = self._internal
-	internal.scope = "Everyone"
+	assertRoot(self, "Replicate")
 
-	for _, plr in Players:GetPlayers() do
-		if playersready[plr] then
-			sendCreation(internal, plr)
-		end
+	local internal = self._internal
+	internal.Scope = "Everyone"
+	table.clear(internal.Excluded)
+
+	for plr in pairs(_ready) do
+		sync(self, plr)
 	end
 end
 
 --
 
 function OwlReplicaServer:ReplicateFor(plr: Player)
+	assertRoot(self, "ReplicateFor")
+
 	local internal = self._internal
 
-	if internal.scope == "None" then
-		internal.scope = "Selective"
+	if internal.Scope == "Everyone" then
+		internal.Excluded[plr] = nil
+	else
+		internal.Scope = "Selective"
+		internal.Selected[plr] = true
 	end
 
-	internal.replicated_for[plr] = true
-
-	if playersready[plr] then
-		sendCreation(internal, plr)
-	end
+	sync(self, plr)
 end
 
 --
 
-function OwlReplicaServer:ReplicateForList(player_list: {Player})
-	for _, plr in player_list do
+function OwlReplicaServer:ReplicateForList(players: {Player})
+	for _, plr in ipairs(players) do
 		self:ReplicateFor(plr)
 	end
 end
@@ -356,216 +323,163 @@ end
 --
 
 function OwlReplicaServer:DestroyFor(plr: Player)
+	assertRoot(self, "DestroyFor")
+
 	local internal = self._internal
-	internal.replicated_for[plr] = nil
-	SigOwlReplicaDestroyed:Fire(plr, {Id = self.Id})
+
+	if internal.Scope == "Everyone" then
+		internal.Excluded[plr] = true
+	else
+		internal.Selected[plr] = nil
+	end
+
+	sync(self, plr)
 end
 
 --
 
 function OwlReplicaServer:IsReplicatedFor(plr: Player): boolean
-	return shouldReplicateTo(self._internal, plr)
+	return self._internal.Root._internal.Known[plr] == true
 end
 
 -- > // Funcs : Mutations \\ < --
 
-function OwlReplicaServer:SetValue(path: Path, value: any)
-	local old_value = PathUtils.Set(self.Data, path, value)
+local function mutate(self: any, entry: MutationEntry): any
 	local internal = self._internal
+	assert(not internal.Destroyed, "[OwlReplica] This replica is destroyed.")
 
-	queueMutation(internal, {Kind = "Set", Path = path, Value = value})
-	internal.change_listeners:FireBubbled(path, {value, old_value}, {path})
-	recordChange(internal, path, old_value, value)
+	local result = ReplicaCore.Apply(self, entry)
+	internal.Version += 1
+
+	if next(internal.Root._internal.Known) then
+		broadcast(self, {
+			T = "M",
+			Id = self.Id,
+			K = entry.Kind,
+			P = entry.Path,
+			V = deepCopy(entry.Value),
+			I = entry.Index,
+		})
+	end
+
+	return result
+end
+
+--
+
+function OwlReplicaServer:SetValue(path: Path, value: any)
+	mutate(self, {Kind = "Set", Path = PathUtils.Normalize(path), Value = value})
 end
 
 --
 
 function OwlReplicaServer:SetValues(path: Path, values: {[string]: any})
-	local target = PathUtils.Get(self.Data, path)
-	assert(type(target) == "table", "[OwlKnitReplica] SetValues: path is not a table.")
-
-	for k, v in values do
-		target[k] = v
-	end
-
-	local internal = self._internal
-	queueMutation(internal, {Kind = "SetValues", Path = path, Value = values})
+	assert(type(values) == "table", "[OwlReplica] SetValues expects a table of values.")
+	mutate(self, {Kind = "SetValues", Path = PathUtils.Normalize(path), Value = values})
 end
 
 --
 
-function OwlReplicaServer:ArrayInsert(path: Path, value: any): number
-	local new_index = PathUtils.ArrayInsert(self.Data, path, value)
-	local internal = self._internal
+function OwlReplicaServer:ArrayInsert(path: Path, value: any, index: number?): number
+	local parts = PathUtils.Normalize(path)
+	local array = PathUtils.GetTable(self.Data, parts, "ArrayInsert")
+	local finalIndex = math.clamp(index or (#array + 1), 1, #array + 1)
 
-	queueMutation(internal, {Kind = "ArrayInsert", Path = path, Value = value, Index = new_index})
-	internal.array_insert_listeners:FireExact(path, new_index, value)
-	recordChange(internal, path, nil, value)
-
-	return new_index
+	return mutate(self, {Kind = "ArrayInsert", Path = parts, Value = value, Index = finalIndex})
 end
 
 --
 
 function OwlReplicaServer:ArraySet(path: Path, index: number, value: any)
-	local array = PathUtils.Get(self.Data, path)
-	local old_value = array and array[index] or nil
-	PathUtils.ArraySet(self.Data, path, index, value)
-	local internal = self._internal
-
-	queueMutation(internal, {Kind = "ArraySet", Path = path, Value = value, Index = index})
-	internal.array_set_listeners:FireExact(path, index, value)
-	recordChange(internal, path, old_value, value)
+	mutate(self, {Kind = "ArraySet", Path = PathUtils.Normalize(path), Value = value, Index = index})
 end
 
 --
 
 function OwlReplicaServer:ArrayRemove(path: Path, index: number): any
-	local removed = PathUtils.ArrayRemove(self.Data, path, index)
-	local internal = self._internal
-
-	queueMutation(internal, {Kind = "ArrayRemove", Path = path, Index = index})
-	internal.array_remove_listeners:FireExact(path, index, removed)
-	recordChange(internal, path, removed, nil)
-
-	return removed
+	return mutate(self, {Kind = "ArrayRemove", Path = PathUtils.Normalize(path), Index = index})
 end
 
---
+-- > // Func : Write \\ < --
 
-function OwlReplicaServer:GetData(path: Path): any
-	return PathUtils.Get(self.Data, path)
-end
+function OwlReplicaServer:Write(action: string, ...: any)
+	local impl = self._internal.ActionImpls[action]
+	assert(type(impl) == "function", ("[OwlReplica] Unknown action %q on replica %q."):format(tostring(action), self.Token))
 
---
+	local args = table.pack(...)
 
-function OwlReplicaServer:Write(action_name: string, ...: any)
-	local action_fn = self.Actions[action_name]
-	assert(action_fn, `[OwlKnitReplica] Action unknown: "{action_name}"`)
-	action_fn(...)
-end
+	impl(self, ...)
+	ReplicaCore.FireWrite(self, action, args)
 
--- > // Funcs : Listeners \\ < --
-
-function OwlReplicaServer:ListenToChange(path: Path, listener: (any, any?, Path) -> ()): () -> ()
-	return self._internal.change_listeners:Add(path, listener)
-end
-
---
-
-function OwlReplicaServer:ListenToFullChange(listener: (any, any) -> (), comparator: ((any, any) -> boolean)?): () -> ()
-	local internal = self._internal
-	local entry = {listener = listener, comparator = comparator or DefaultComparator}
-	table.insert(internal.full_change_listeners, entry)
-
-	if not internal.heartbeat_conn then
-		internal.heartbeat_conn = RunService.Heartbeat:Connect(function()
-			flushFullChangeListeners(internal)
-		end)
-	end
-
-	return function()
-		local idx = table.find(internal.full_change_listeners, entry)
-
-		if idx then
-			table.remove(internal.full_change_listeners, idx)
-		end
-
-		if #internal.full_change_listeners == 0 and internal.heartbeat_conn then
-			internal.heartbeat_conn:Disconnect()
-			internal.heartbeat_conn = nil
-		end
+	if next(self._internal.Root._internal.Known) then
+		broadcast(self, {T = "W", Id = self.Id, A = action, Args = deepCopy(args)})
 	end
 end
 
---
+-- > // Func : Destroy \\ < --
 
-function OwlReplicaServer:ListenToArrayInsert(path: Path, listener: (number, any) -> ()): () -> ()
-	return self._internal.array_insert_listeners:Add(path, listener)
-end
-
---
-
-function OwlReplicaServer:ListenToArraySet(path: Path, listener: (number, any) -> ()): () -> ()
-	return self._internal.array_set_listeners:Add(path, listener)
-end
-
---
-
-function OwlReplicaServer:ListenToArrayRemove(path: Path, listener: (number, any) -> ()): () -> ()
-	return self._internal.array_remove_listeners:Add(path, listener)
-end
-
---
-
-function OwlReplicaServer:ListenToWrite(action_name: string, listener: (...any) -> ()): () -> ()
-	local internal = self._internal
-	internal.write_listeners[action_name] = internal.write_listeners[action_name] or {}
-
-	table.insert(internal.write_listeners[action_name], listener)
-
-	return function()
-		local list = internal.write_listeners[action_name]
-
-		if list then
-			local idx = table.find(list, listener)
-
-			if idx then
-				table.remove(list, idx)
-			end
-		end
+local function destroyTree(replica: any)
+	for _, child in ipairs(table.clone(replica.Children)) do
+		destroyTree(child)
 	end
+
+	table.clear(replica.Children)
+	_replicas[replica.Id] = nil
+	_roots[replica.Id] = nil
+
+	ReplicaCore.Teardown(replica)
 end
 
 --
-
-function OwlReplicaServer:OnDestroy(listener: () -> ()): () -> ()
-	return self._internal.destroy_bus:Connect(listener)
-end
-
---
-
-function OwlReplicaServer:AddCleanupTask(cleanup_task: any)
-	table.insert(self._internal.cleanup_tasks, cleanup_task)
-end
-
--- > // Funcs : Destructors \\ < --
 
 function OwlReplicaServer:Destroy()
 	local internal = self._internal
-	if internal.destroyed then return end
-	internal.destroyed = true
 
-	for _, child in self.Children do
-		(child :: any):Destroy()
+	if internal.Destroyed then
+		return
 	end
 
-	if internal.scope == "Everyone" then
-		SigOwlReplicaDestroyed:FireAll({ Id = self.Id })
-	elseif internal.scope == "Selective" then
-		for player in internal.replicated_for do
-			SigOwlReplicaDestroyed:Fire(player, { Id = self.Id })
+	local root = internal.Root
+	broadcast(self, {T = "D", Id = self.Id})
+
+	if self == root then
+		table.clear(internal.Known)
+	end
+
+	if self.Parent then
+		local siblings = self.Parent.Children
+		local index = table.find(siblings, self)
+
+		if index then
+			table.remove(siblings, index)
 		end
 	end
 
-	for _, cleanup_task in internal.cleanup_tasks do
-		if type(cleanup_task) == "function" then
-			cleanup_task()
-		elseif type(cleanup_task) == "table" and cleanup_task.Destroy then
-			cleanup_task:Destroy()
+	destroyTree(self)
+end
+
+-- > // Funcs : Queries \\ < --
+
+local function getReplicaById(id: number): any?
+	return _replicas[id]
+end
+
+--
+
+local function getReplicas(token: string?): {any}
+	local result = {}
+
+	for _, replica in pairs(_replicas) do
+		if token == nil or replica.Token == token then
+			table.insert(result, replica)
 		end
 	end
 
-	if internal.heartbeat_conn then
-		internal.heartbeat_conn:Disconnect()
-		internal.heartbeat_conn = nil
-	end
-
-	internal.destroy_bus:Fire()
-	dirty_replicas[self.Id] = nil
-	owlreplicas[self.Id] = nil
+	return result
 end
 
 return {
-    New = OwlReplicaServer.New,
+	New = OwlReplicaServer.New,
+	GetReplicaById = getReplicaById,
+	GetReplicas = getReplicas,
 }

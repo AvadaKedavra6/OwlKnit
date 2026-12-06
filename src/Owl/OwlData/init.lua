@@ -1,300 +1,481 @@
+--!strict
 --[[
 				Owl - Data
-				This is a Knit rewrited for be more modern and friendly
-				Made with <3 by Dev_Abrahel | dc: ._morax6_.
+				Made with <3 by Dev_Abrahel
 --]]
 
 -- > // Variables \\ < --
 
+local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
+
 assert(RunService:IsServer(), "[Owl - Data] Can only be used on the server.")
 
 --
 
-local Promise = require(script.Parent.Parent.Libs.Promise)
-local Signal = require(script.Parent.Parent.Libs.Signal)
-local Trove = require(script.Parent.Parent.Libs.Trove)
+local Libs = script.Parent.Parent.Libs
 
---
+local Promise = require(Libs.Promise)
+local Signal = require(Libs.Signal)
+local Trove = require(Libs.Trove)
+local OwlReplica = require(Libs.OwlReplica)
 
 local OwlShared = require(script.Parent.OwlShared)
+local OwlServer = require(script.Parent.OwlServer)
 local OwlProfile = require(script.OwlProfile)
 local Log = OwlShared.Logger("Data")
 
 --
 
-local OwlData = {}
-local _owl: any = nil
-local _adapter: any = nil
-local _profiles: {[number]: any} = {}
-local _pending: {[number]: any} = {}
-local _trove = Trove.new()
-local _started = false
-
---
-
-OwlData.ProfileLoaded = Signal.new()
-OwlData.ProfileReleased = Signal.new()
-OwlData.SaveFailed = Signal.new()
-
---
+local ProfileToken = "OwlProfile"
+local CloseTimeout = 25
 
 local DefaultConfig = {
 	Backend = "ProfileStore",
 	AutoSave = true,
 	SaveInterval = 60,
+	KickOnLoadFail = true,
+	KickMessage = "[Owl] Your data could not be loaded. Please rejoin.",
 }
 
--- > // Func : Resolve Adapter \\ < --
+local Backends = {
+	ProfileStore = script.ProfileStoreAdapter,
+	DataStore2 = script.DataStoreAdapter,
+}
 
-local function resolveAdapter(config: {[string]: any})
-	local backend = config.Backend or DefaultConfig.Backend
-	
-	if backend == "ProfileStore" then
-		local ok, Adapter = pcall(require, script.ProfileStoreAdapter)
-		
-		if ok then
-			Log.info("Using ProfileStore backend.")
-			return Adapter
-		else
-			Log.warn("ProfileStore backend failed to load: %s, falling back to DataStore2.", tostring(Adapter))
-			backend = "DataStore2"
-		end
+local LoadOptionKeys = {
+	StoreName = true, Template = true, Migrations = true, Replicate = true, Key = true,
+	storeName = true, schema = true, migrations = true,
+}
+
+--
+
+local OwlData = {}
+
+OwlData.ProfileLoaded = Signal.new()
+OwlData.ProfileReleased = Signal.new()
+OwlData.LoadFailed = Signal.new()
+OwlData.SaveFailed = Signal.new()
+
+-- > // Types \\ < --
+
+export type Profile = OwlProfile.Profile
+
+--
+
+export type ReplicateOptions = {
+	Keys: {string}?,
+	Token: string?,
+}
+
+--
+
+export type LoadOptions = {
+	StoreName: string,
+	Template: {[string]: any},
+	Migrations: {[number]: (data: {[string]: any}) -> ()}?,
+	Replicate: (boolean | ReplicateOptions)?,
+	Key: (string | (plr: Player) -> string)?,
+}
+
+-- > // States \\ < --
+
+local _config: {[string]: any} = DefaultConfig
+local _started = false
+local _closeBound = false
+local _bootstrapped = Signal.new()
+local _trove: any = nil
+
+local _adapters: {[string]: any} = {}
+local _profiles: {[Player]: Profile} = {}
+local _pending: {[Player]: any} = {}
+local _releasing: {[Player]: any} = {}
+
+-- > // Func : Adapter \\ < --
+
+local function getAdapterClass(backend: string)
+	local module = Backends[backend]
+
+	if not module then
+		error(("[Owl - Data] Unknown backend %q (use \"ProfileStore\" or \"DataStore2\")."):format(tostring(backend)), 0)
 	end
-	
-	if backend == "DataStore2" then
-		local ok, Adapter = pcall(require, script.DataStoreAdapter)
-		
-		if ok then
-			Log.info("Using DataStore2 backend.")
-			return Adapter
-		else
-			Log.warn("DataStore2 backend failed to load: %s", tostring(Adapter))
-		end
+
+	local ok, result = pcall(require, module)
+
+	if not ok then
+		error(("[Owl - Data] The %s backend failed to load: %s"):format(backend, tostring(result)), 0)
 	end
-	
-	error("[Owl - Data] No valid backend available. Check your Packages/Libs folder.")
+
+	return result
 end
 
--- > // Func : Release Profile \\ < --
+--
 
-local function releaseProfile(plr: Player)
-	local profile = _profiles[plr.UserId]
-	if not profile then return end
-	
-	_profiles[plr.UserId] = nil
-	profile:_release()
-	
-	Log.info("Profile released for %s.", plr.Name)
-	OwlData.ProfileReleased:Fire(plr)
-end
+local function getAdapter(backend: string, storeName: string, template: {[string]: any}, migrations: any)
+	local cacheKey = backend .. "/" .. storeName
+	local cached = _adapters[cacheKey]
 
--- > // Func : Fire Profile Loaded \\ < --
-
-local function fireProfileLoaded(plr: Player, profile: any)
-	if not _owl then return end
-	local registry = _owl._GetServiceRegistry and _owl._GetServiceRegistry() or {}
-	
-	for _, service in pairs(registry) do
-		if type(service.OwlOnProfileLoaded) == "function" then
-			task.spawn(function()
-				local ok, err = pcall(service.OwlOnProfileLoaded, service, plr, profile)
-				
-				if not ok then
-					Log.warn("Error in OwlOnProfileLoaded for service %q: %s", tostring(service.Name), tostring(err))
-				end
-			end)
+	if cached then
+		if cached.Template ~= template then
+			Log:Warn("Store %q is loaded with two different Template tables: the first one is used.", storeName)
 		end
+
+		return cached.Adapter
 	end
+
+	local adapter = getAdapterClass(backend).new(storeName, template, migrations)
+	_adapters[cacheKey] = {Adapter = adapter, Template = template}
+
+	return adapter
 end
 
--- > // Func : Bootstrap \\ < --
+-- > // Func : Normalize Options \\ < --
 
-function OwlData._Bootstrap(owl: any)
-	assert(not _started, "[Owl - Data] OwlData already bootstrapped.")
-	_owl = owl
-	_started = true
-	
-	local config = (owl.Config and owl.Config.Data) or DefaultConfig
-	local AdapterClass = resolveAdapter(config)
-	OwlData._AdapterClass = AdapterClass
-	
-	if config.AutoSave ~= false then
-		local interval = config.SaveInterval or DefaultConfig.SaveInterval
-		local accumulated = 0
+local function normalizeOptions(options: any): {[string]: any}
+	assert(type(options) == "table", "[Owl - Data] Load expects an options table: { StoreName = ..., Template = ... }.")
+	OwlShared.WarnUnknownKeys(options, LoadOptionKeys, "OwlData.Load", Log)
 
-		_trove:Add(RunService.Heartbeat:Connect(function(dt)
-			accumulated += dt
-			
-			if accumulated >= interval then
-				accumulated = 0
-				OwlData._AutoSave()
+	local opts = {
+		StoreName = options.StoreName or options.storeName,
+		Template = options.Template or options.schema,
+		Migrations = options.Migrations or options.migrations,
+		Replicate = options.Replicate,
+		Key = options.Key,
+	}
+
+	assert(type(opts.StoreName) == "string" and #opts.StoreName > 0, "[Owl - Data] Load: StoreName must be a non empty string.")
+	assert(type(opts.Template) == "table", "[Owl - Data] Load: Template must be a table (the default data of a new player).")
+	assert(opts.Migrations == nil or type(opts.Migrations) == "table", "[Owl - Data] Load: Migrations must be a table {[version]: function(data)}.")
+	assert(opts.Key == nil or type(opts.Key) == "string" or type(opts.Key) == "function", "[Owl - Data] Load: Key must be a string or a function(plr) -> string.")
+
+	return opts
+end
+
+--
+
+local function resolveKey(key: any, plr: Player): string
+	if type(key) == "function" then
+		return tostring(key(plr))
+	elseif type(key) == "string" then
+		return key
+	end
+
+	return tostring(plr.UserId)
+end
+
+-- > // Func : Replica (owner only) \\ < --
+
+local function createReplica(plr: Player, data: {[string]: any}, replicate: any): (any?, {[string]: boolean}?)
+	if not replicate then
+		return nil, nil
+	end
+
+	local token = ProfileToken
+	local keys: {[string]: boolean}? = nil
+
+	if type(replicate) == "table" then
+		token = replicate.Token or token
+
+		if replicate.Keys then
+			keys = {}
+
+			for _, key in ipairs(replicate.Keys) do
+				(keys :: any)[key] = true
 			end
-		end))
-
-		Log.info("Auto-save enabled every %ds.", interval)
+		end
 	end
-	
-	game:BindToClose(function()
-		Log.info("Server closing, saving all profiles...")
-		OwlData.SaveAll()
-	end)
 
-	Log.info("OwlData bootstrapped with backend %q.", config.Backend or DefaultConfig.Backend)
+	local replicaData = data
+
+	if keys then
+		replicaData = {}
+
+		for key in pairs(keys) do
+			replicaData[key] = data[key]
+		end
+	end
+
+	local replica = OwlReplica.New({
+		Token = token,
+		Data = replicaData,
+		Tags = {UserId = plr.UserId},
+	})
+
+	replica:ReplicateFor(plr)
+	return replica, keys
 end
 
--- > // Func : Load Profile \\ < --
+-- > // Func : Session Lost \\ < --
 
-function OwlData.Load(plr: Player, opts: {storeName: string, schema: {[string]: any}, migrations: {[number]: (data: {[string]: any}) -> ()}?}): any
-	assert(type(opts.storeName) == "string" and #opts.storeName > 0, "[Owl - Data] Load: storeName must be a non empty string.")
-	assert(type(opts.schema) == "table", "[Owl - Data] Load: schema must be a table.")
-	
+local function onSessionLost(plr: Player, profile: Profile)
+	if _profiles[plr] ~= profile then
+		return
+	end
+
+	_profiles[plr] = nil;
+	(profile :: any):_markLost()
+
+	Log:Warn("The data session of %s was opened somewhere else the player is kicked without saving.", plr.Name)
+	OwlData.ProfileReleased:Fire(plr, profile)
+
+	if plr.Parent then
+		plr:Kick("[Owl] Your data was opened in another server. Please rejoin.")
+	end
+end
+
+-- > // Func : Load \\ < --
+
+function OwlData.Load(plr: Player, options: LoadOptions)
+	assert(typeof(plr) == "Instance" and plr:IsA("Player"), "[Owl - Data] Load expects a Player.")
+
+	local opts = normalizeOptions(options)
+
 	if not _started then
-		return Promise.new(function(resolve, reject)
-			local attempts = 0
-			repeat
-				task.wait(0.1)
-				attempts += 1
-			until _started or attempts >= 50
-
-			if not _started then
-				reject("[Owl - Data] Load: OwlData not bootstrapped after 5s. Make sure Owl.Start() has been called.")
-				return
-			end
-
-			OwlData.Load(plr, opts):andThen(resolve):catch(reject)
-		end)
+		return Promise.fromEvent(_bootstrapped)
+			:timeout(30, "[Owl - Data] OwlData was not bootstrapped after 30s. Is Owl.Start() called ?")
+			:andThen(function()
+				return OwlData.Load(plr, options)
+			end)
 	end
 
-	if _profiles[plr.UserId] then
-		Log.warn("Profile for %s is already loaded.", plr.Name)
-		return Promise.resolve(_profiles[plr.UserId])
-	end
-	
-	if _pending[plr.UserId] then
-		return _pending[plr.UserId]
-	end
-	
-	local adapter = OwlData._AdapterClass.new(opts.storeName, opts.schema, opts.migrations)
-	
-	local loadPromise = adapter:Load(plr):andThen(function(result)
-		if plr.Parent == nil then
-			pcall(result.onRelease)
-			return Promise.reject("Player left before profile was ready.")
+	local existing = _profiles[plr]
+
+	if existing then
+		if existing.StoreName ~= opts.StoreName then
+			return Promise.reject(("[Owl - Data] %s already has a profile in %q: OwlData manages one profile per player."):format(plr.Name, existing.StoreName))
 		end
-		
-		local profile = OwlProfile.new(plr, result.data, result.onSave, result.onRelease)
-		
+
+		return Promise.resolve(existing)
+	end
+
+	if _pending[plr] then
+		return _pending[plr]
+	end
+
+	if plr.Parent == nil then
+		return Promise.reject("[Owl - Data] The player already left.")
+	end
+
+	local backend = _config.Backend
+	local key = resolveKey(opts.Key, plr)
+
+	if backend == "DataStore2" and opts.Key ~= nil then
+		Log:Warn("Load: Key is ignored with the DataStore2 backend (it always uses the UserId).")
+	end
+
+	local adapter = getAdapter(backend, opts.StoreName, opts.Template, opts.Migrations)
+
+	local promise = adapter:Load(plr, key):andThen(function(session)
+		if plr.Parent == nil then
+			session.Release()
+			return Promise.reject("[Owl - Data] The player left before the profile was ready.")
+		end
+
+		local replica, replicatedKeys = createReplica(plr, session.Data, opts.Replicate)
+
+		local profile = OwlProfile.new(plr, session, {
+			StoreName = opts.StoreName,
+			Key = key,
+			Template = opts.Template,
+			Replica = replica,
+			ReplicatedKeys = replicatedKeys,
+			Release = OwlData.Release,
+		})
+
+		session.Lost:Connect(function()
+			onSessionLost(plr, profile)
+		end)
+
 		profile.SaveFailed:Connect(function(err)
 			OwlData.SaveFailed:Fire(plr, err)
 		end)
-		
-		_profiles[plr.UserId] = profile
-		_pending[plr.UserId] = nil
-		
-		Log.info("Profile ready for %s.", plr.Name)
+
+		_pending[plr] = nil
+		_profiles[plr] = profile
+
+		Log:Info("Profile of %s loaded (%s%s).", plr.Name, opts.StoreName, if profile.IsNew then ", new player" else "")
+
 		OwlData.ProfileLoaded:Fire(plr, profile)
-		
-		fireProfileLoaded(plr, profile)
+		OwlServer._Dispatch("OwlOnProfileLoaded", plr, profile)
+
 		return profile
 	end):catch(function(err)
-		_pending[plr.UserId] = nil
-		Log.warn("Failed to load profile for %s: %s", plr.Name, tostring(err))
-		OwlData.SaveFailed:Fire(plr, err)
+		_pending[plr] = nil
+
+		if plr.Parent == nil then
+			Log:Info("Load cancelled for %s (left).", plr.Name)
+			return Promise.reject(err)
+		end
+
+		Log:Warn("Failed to load the profile of %s: %s", plr.Name, tostring(err))
+		OwlData.LoadFailed:Fire(plr, err)
+
+		if _config.KickOnLoadFail ~= false then
+			plr:Kick(_config.KickMessage)
+		end
+
 		return Promise.reject(err)
 	end)
-	
-	_pending[plr.UserId] = loadPromise
-	return loadPromise
-end
 
--- > // Func : Get Profile \\ < --
-
-function OwlData.Get(plr: Player): any?
-	return _profiles[plr.UserId]
-end
-
--- > // Func : Await Profile \\ < --
-
-function OwlData.Await(plr: Player, timeout: number?): any
-	local existing = _profiles[plr.UserId]
-	if existing then return Promise.resolve(existing) end
-	
-	if _pending[plr.UserId] then 
-		return _pending[plr.UserId]
+	if promise:getStatus() == Promise.Status.Started then
+		_pending[plr] = promise
 	end
-	
-	return Promise.new(function(resolve, reject)
-		local conn: RBXScriptConnection
-		local timeoutThread: thread?
 
-		conn = OwlData.ProfileLoaded:Connect(function(loadedPlr, profile)
-			if loadedPlr == plr then
-				if timeoutThread then task.cancel(timeoutThread) end
-				conn:Disconnect()
-				resolve(profile)
-			end
-		end)
-
-		if timeout then
-			timeoutThread = task.delay(timeout, function()
-				conn:Disconnect()
-				reject(("[Owl - Data] Await timeout (%ds) for %s."):format(timeout, plr.Name))
-			end)
-		end
-	end)
+	OwlServer.AddPlayerWork(plr, promise)
+	return promise
 end
 
--- > // Func : Release Plr \\ < --
+-- > // Funcs : Access \\ < --
 
-function OwlData._ReleasePlayer(plr: Player)
-	releaseProfile(plr)
+function OwlData.Get(plr: Player): Profile?
+	return _profiles[plr]
+end
+
+--
+
+function OwlData.Await(plr: Player, timeout: number?)
+	local existing = _profiles[plr]
+
+	if existing then
+		return Promise.resolve(existing)
+	end
+
+	local promise = _pending[plr] or Promise.fromEvent(OwlData.ProfileLoaded, function(loadedPlr: Player)
+		return loadedPlr == plr
+	end):andThen(function()
+		return _profiles[plr]
+	end)
+
+	if timeout then
+		promise = promise:timeout(timeout, ("[Owl - Data] Await timed out after %gs for %s."):format(timeout, plr.Name))
+	end
+
+	return promise
+end
+
+-- > // Func : Release \\ < --
+
+function OwlData.Release(plr: Player)
+	local releasing = _releasing[plr]
+
+	if releasing then
+		return releasing
+	end
+
+	local profile = _profiles[plr]
+
+	if not profile then
+		return Promise.resolve()
+	end
+
+	_profiles[plr] = nil
+
+	local promise = (profile :: any):_release():finally(function()
+		_releasing[plr] = nil
+	end)
+
+	_releasing[plr] = promise
+
+	Log:Info("Profile of %s released.", plr.Name)
+	OwlData.ProfileReleased:Fire(plr, profile)
+
+	return promise
 end
 
 -- > // Func : Save All \\ < --
 
 function OwlData.SaveAll()
-	local count = 0
-	
-	for userId, profile in pairs(_profiles) do
-		local ok, err = pcall(function()
-			profile:Save()
-		end)
-		
-		if not ok then
-			Log.warn("SaveAll: failed for userId %d: %s", userId, tostring(err))
-		else
-			count += 1
-		end
+	local saves = {}
+
+	for _, profile in pairs(_profiles) do
+		table.insert(saves, profile:Save())
 	end
-	
-	Log.info("SaveAll: %d profile(s) saved.", count)
+
+	return Promise.allSettled(saves)
 end
 
--- > // Func : Auto Save \\ < --
+-- > // Func : Bootstrap \\ < --
 
-function OwlData._AutoSave()
-	for _, profile in pairs(_profiles) do
-		if not profile:IsReleased() then
-			profile:Save():catch(function(err)
-				Log.warn("AutoSave failed for %s: %s", profile._plr.Name, tostring(err))
-			end)
-		end
+function OwlData._Bootstrap(owl: any)
+	if _started then
+		return
 	end
+
+	local config = table.clone(DefaultConfig)
+
+	for key, value in pairs(owl.Config.Data or {}) do
+		config[key] = value
+	end
+
+	_config = config
+
+	getAdapterClass(config.Backend)
+
+	_trove = Trove.new()
+
+	if config.AutoSave ~= false then
+		local interval = config.SaveInterval or DefaultConfig.SaveInterval
+		local accumulated = 0
+
+		_trove:Connect(RunService.Heartbeat, function(dt: number)
+			accumulated += dt
+
+			if accumulated < 1 then
+				return
+			end
+
+			accumulated = 0
+			local now = os.clock()
+
+			for plr, profile in pairs(_profiles) do
+				if (profile :: any):_shouldAutoSave(now, interval) then
+					profile:Save():catch(function(err)
+						Log:Warn("Auto save failed for %s: %s", plr.Name, tostring(err))
+					end)
+				end
+			end
+		end)
+	end
+
+	_trove:Connect(Players.PlayerRemoving, function(plr: Player)
+		task.defer(OwlData.Release, plr)
+	end)
+
+	if not _closeBound then
+		_closeBound = true
+
+		game:BindToClose(function()
+			local releases = {}
+
+			for plr in pairs(_profiles) do
+				table.insert(releases, OwlData.Release(plr))
+			end
+
+			Promise.allSettled(releases):timeout(CloseTimeout):await()
+		end)
+	end
+
+	_started = true
+	_bootstrapped:Fire()
+
+	Log:Info("OwlData ready (%s, auto save %s).", config.Backend, if config.AutoSave ~= false then ("every %ds"):format(config.SaveInterval) else "off")
 end
 
 -- > // Func : Destroy \\ < --
 
 function OwlData._Destroy()
-	OwlData.SaveAll()
-	_trove:Destroy()
-	
-	table.clear(_profiles)
+	for plr in pairs(_profiles) do
+		OwlData.Release(plr)
+	end
+
+	if _trove then
+		_trove:Destroy()
+		_trove = nil
+	end
+
 	table.clear(_pending)
-	
 	_started = false
-	_owl     = nil
-	_adapter = nil
+	_config = DefaultConfig
 end
 
 return OwlData

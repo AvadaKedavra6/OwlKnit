@@ -1,331 +1,246 @@
+--!strict
 --[[
 				Owl - Client
-				This is a Knit rewrited for be more modern and friendly
-				Made with <3 by Dev_Abrahel | dc: ._morax6_.
+				Made with <3 by Dev_Abrahel
 --]]
 
 -- > // Variables \\ < --
 
-local RunService = game:GetService("RunService")
 local Players = game:GetService("Players")
-assert(RunService:IsClient(), "[Owl] OwlClient can only be used in client.")
+local RunService = game:GetService("RunService")
+
+assert(not RunService:IsServer(), "[Owl] OwlClient can only be used on the client.")
 
 --
 
-local Comm = require(script.Parent.Parent.Libs.Comm)
-local Trove = require(script.Parent.Parent.Libs.Trove)
-local Signal = require(script.Parent.Parent.Libs.Signal)
-local Promise = require(script.Parent.Parent.Libs.Promise)
+local Libs = script.Parent.Parent.Libs
+
+local Comm = require(Libs.Comm)
+local Promise = require(Libs.Promise)
+local Signal = require(Libs.Signal)
+local Trove = require(Libs.Trove)
+
+local OwlShared = require(script.Parent.OwlShared)
+local OwlError = require(script.Parent.OwlError)
+local OwlProfiler = require(script.Parent.OwlProfiler)
+
+local Log = OwlShared.Logger("Client")
 local ClientComm = Comm.ClientComm
 
 --
 
-local OwlShared = require(script.Parent.OwlShared)
-local OwlComponent = require(script.Parent.OwlComponent)
-local Log = OwlShared.Logger("Client")
-
---
-
 local CommParent = script.Parent.Parent
-local CommFolderTimeout = 10
-local PlayerGuiTimeout = 10
+local CommFolderName = "Comm"
+local InternalNamespace = "__OwlInternal"
+local ServerWaitWarn = 15
+local CharacterPartTimeout = 30
+
+local ControllerHooks = {
+	"OwlOnCharacterAdded", "OwlOnCharacterRemoving", "OwlOnPlayerCharacterReady",
+	"OwlOnLocalPlayerReady", "OwlOnPlayerLeft",
+}
 
 --
 
 local OwlClient = {}
-local _clientComms: {[string]: ClientCommEntry} = {}
-local _commFolder: Instance? = nil
 
 -- > // Types \\ < --
 
-type Middleware = {(plr: Player, args: {unknown}) -> (boolean, ...unknown)}
-type TroveLike = {Destroy: (self: TroveLike) -> ()}
-
---
-
-type ServiceProxy = {[string]: unknown}
-
---
-
-type ClientCommLike = {
-	Destroy: (self: ClientCommLike) -> (),
-	GetFunction: (self: ClientCommLike, name: string) -> unknown,
-	GetSignal: (self: ClientCommLike, name: string) -> unknown,
-	GetProperty: (self: ClientCommLike, name: string) -> unknown,
+export type SessionInfo = {
+	Token: string,
+	JoinedAt: number,
+	JobId: string,
 }
 
-type ClientCommEntry = {
-	_comm: ClientCommLike,
-	_proxy: ServiceProxy,
-}
+-- > // States \\ < --
+
+local _owl: any = nil
+local _commFolder: Instance? = nil
+local _internalComm: any = nil
+local _lifecycleTrove: any = nil
+local _ordered: {any} = {}
+local _usedHooks: {[string]: boolean} = {}
+local _remoteObjects: {any} = {}
+
+-- > // Func : Dispatch Hook \\ < --
+
+local function runHook(item: any, hookName: string, fn: (...any) -> (), ...: any)
+	local ok, err = xpcall(fn, debug.traceback, item, ...)
+
+	if not ok then
+		Log:Error("Error in %s of %q:\n%s", hookName, tostring(item.Name), OwlShared.Hint(tostring(err), "Hook"))
+	end
+end
 
 --
 
-type OwlLike = {
-	GetController: (name: string) -> unknown,
-	GetService: (name: string) -> unknown,
-	_GetControllerRegistry: () -> {[string]: Controller},
-	_InjectClientServiceProxy: (name: string, proxy: ServiceProxy) -> (),
-}
+local function dispatch(hookName: string, ...: any)
+	for _, item in ipairs(_ordered) do
+		local fn = item[hookName]
 
---
+		if type(fn) == "function" then
+			task.spawn(runHook, item, hookName, fn, ...)
+		end
+	end
+end
 
-type Controller = {
-	Name: string,
-	Dependencies: {string}?,
-	OwlInit: ((self: Controller) -> ())?,
-	OwlStart: ((self: Controller) -> ())?,
-	OwlDestroy: ((self: Controller) -> ())?,
-	OwlOnCharacterAdded: ((self: Controller, char: Model) -> ())?,
-	OwlOnCharacterRemoving: ((self: Controller, char: Model) -> ())?,
-	OwlOnPlayerCharacterReady: ((self: Controller, plr: Player, char: Model) -> ())?,
-	OwlOnLocalPlayerReady: ((self: Controller, plr: Player) -> ())?,
-	OwlOnPlayerLeft: ((self: Controller, plr: Player) -> ())?,
-	GetController: ((self: Controller, name: string) -> unknown)?,
-	GetService: ((self: Controller, name: string) -> unknown)?,
-	CreateLocalSignal: ((self: Controller) -> unknown)?,
-	Destroy: ((self: Controller) -> ())?,
-	Trove: TroveLike?,
-	_trove: TroveLike?,
-	[string]: unknown,
-}
+-- > // Func : Wait For Server \\ < --
 
---
+local function waitForServer()
+	return Promise.new(function(resolve)
+		local done = false
 
-local _owl: OwlLike? = nil
-
--- > // Func : Wait For Comm Folder \\ < --
-
-local function waitForCommFolder(parent: Instance, name: string, timeout: number)
-	return Promise.new(function(resolve, reject)
-		local existing = parent:FindFirstChild(name)
-		if existing then resolve(existing) return end
-
-		local conn: RBXScriptConnection
-		local timeoutThread: thread
-
-		conn = parent.ChildAdded:Connect(function(child)
-			if child.Name == name then
-				task.cancel(timeoutThread)
-				conn:Disconnect()
-				resolve(child)
+		task.delay(ServerWaitWarn, function()
+			if not done then
+				Log:Warn("Still waiting for the server to start after %ds. Is Owl.Start() called on the server ? Is an OwlInit slow ?", ServerWaitWarn)
 			end
 		end)
 
-		timeoutThread = task.delay(timeout, function()
-			conn:Disconnect()
-			reject(("[Owl - Client] Timeout waiting for comm folder '%s'. Is OwlServer running ?"):format(name))
-		end)
+		local folder = CommParent:FindFirstChild(CommFolderName) or CommParent:WaitForChild(CommFolderName, math.huge)
+
+		while folder:GetAttribute("OwlStarted") ~= true do
+			folder:GetAttributeChangedSignal("OwlStarted"):Wait()
+		end
+
+		done = true
+		resolve(folder)
 	end)
 end
 
--- > // Func : Wait For Character \\ < --
+-- > // Func : Create Service Proxy \\ < --
 
-local function waitForCharacterReady(char: Model)
-	local humanoid = char:WaitForChild("Humanoid")
-	local rootPart = char:WaitForChild("HumanoidRootPart")
-	return humanoid, rootPart
-end
+local function createServiceProxy(serviceFolder: Instance)
+	local serviceName = serviceFolder.Name
+	local clientComm = ClientComm.new(_commFolder :: Instance, true, serviceName)
 
--- > // Func : Get Or Create Svc Proxy \\ < --
-
-local function getOrCreateServiceProxy(serviceFolder: Instance, serviceName: string)
-	if _clientComms[serviceName] then
-		return _clientComms[serviceName]._proxy
-	end
-
-	local commFolder = assert(_commFolder, "[Owl] _commFolder not ready.")
-	local clientComm: ClientCommLike = ClientComm.new(commFolder, true, serviceName)
-	
 	local rfFolder = serviceFolder:FindFirstChild("Owl_RF")
 	local reFolder = serviceFolder:FindFirstChild("Owl_RE")
 	local rpFolder = serviceFolder:FindFirstChild("Owl_RP")
 
-	local resolved: {[string]: unknown} = {}
+	local resolved: {[string]: any} = {}
+	local missing: {[string]: boolean} = {}
+	local proxy = {}
 
-	local proxy
-    proxy = setmetatable({}, {
-        __index = function(_, key: string): unknown
-            if resolved[key] ~= nil then 
-                return resolved[key] 
-            end
+	local function findName(folder: Instance?, hashed: string, key: string): string?
+		if not folder then
+			return nil
+		elseif folder:FindFirstChild(hashed) then
+			return hashed
+		elseif folder:FindFirstChild(key) then
+			return key
+		end
 
-            local hashed = OwlShared.HashName(key)
-            local remote: unknown = nil
+		return nil
+	end
 
-            if rfFolder and rfFolder:FindFirstChild(hashed) then
-                local rawFn = clientComm:GetFunction(hashed) :: (...unknown) -> unknown
+	local function resolveRemote(key: string): any
+		local hashed = OwlShared.HashName(key)
+		local functionName = findName(rfFolder, hashed, key)
 
-                remote = function(first: unknown, ...: unknown)
-                    if first == proxy then
-                        return rawFn(...)
-                    else
-                        return rawFn(first, ...)
-                    end
-                end
+		if functionName then
+			local rawFn = OwlProfiler.WrapClientFunction(serviceName, key, clientComm:GetFunction(functionName))
+			local remoteName = serviceName .. "." .. key
 
-            elseif reFolder and reFolder:FindFirstChild(hashed) then
-                remote = clientComm:GetSignal(hashed)
-            elseif rpFolder and rpFolder:FindFirstChild(hashed) then
-                remote = clientComm:GetProperty(hashed)
-            else
-                Log.warn("Remote %q (hash: %s) not found in service %q.", key, hashed, serviceName)
-                return nil
-            end
+			local function unwrap(ok: any, ...: any)
+				if ok == true then
+					return ...
+				end
 
-            resolved[key] = remote
-            return remote
-        end,
+				return Promise.reject(OwlError.FromPayload((...), remoteName))
+			end
 
-        __newindex = function()
-            error("[Owl] Service proxy is read-only.", 2)
-        end,
-    } :: ServiceProxy)
-
-    _clientComms[serviceName] = {
-        _comm = clientComm,
-        _proxy = proxy,
-    }
-
-    return proxy
-end
-
--- > // Func : Auto Watch Client Components \\ < --
-
-local function autoWatchClientComponents()
-	local registry = OwlComponent._GetRegistry and OwlComponent._GetRegistry() or {}
-
-	for _, comp in pairs(registry) do
-		if comp._type == "Client" and not comp._started then
-			local ok, err = pcall(function()
-				comp:Watch()
-			end)
-
-			if not ok then
-				Log.warn("Failed to auto-watch component %q: %s", tostring(comp._tag), tostring(err))
-			else
-				Log.info("Auto-watching Client component %q.", comp._tag)
+			return function(first: any, ...: any)
+				local promise = if first == proxy then rawFn(...) else rawFn(first, ...)
+				return promise:andThen(unwrap)
 			end
 		end
+
+		local signalName = findName(reFolder, hashed, key)
+
+		if signalName then
+			local remoteSignal = OwlProfiler.WrapClientSignal(serviceName, key, clientComm:GetSignal(signalName))
+			table.insert(_remoteObjects, remoteSignal)
+			return remoteSignal
+		end
+
+		local propertyName = findName(rpFolder, hashed, key)
+
+		if propertyName then
+			local remoteProperty = clientComm:GetProperty(propertyName)
+			table.insert(_remoteObjects, remoteProperty)
+			return remoteProperty
+		end
+
+		return nil
 	end
+
+	setmetatable(proxy, {
+		__index = function(_, key: any)
+			if type(key) ~= "string" then
+				return nil
+			end
+
+			local cached = resolved[key]
+
+			if cached ~= nil then
+				return cached
+			end
+
+			if missing[key] then
+				return nil
+			end
+
+			local remote = resolveRemote(key)
+
+			if remote == nil then
+				missing[key] = true
+				Log:Warn("Service %q has no client remote named %q.", serviceName, key)
+				return nil
+			end
+
+			resolved[key] = remote
+			return remote
+		end,
+
+		__newindex = function()
+			error("[Owl] Service proxies are read-only.", 2)
+		end,
+	})
+
+	return proxy
 end
 
--- > // Func : BootStrap COntroller \\ < --
+-- > // Func : Bootstrap Controller \\ < --
 
 local function bootstrapController(controller: any)
 	local controllerName = controller.Name :: string
 	local trove = Trove.new()
-	local plr = Players.LocalPlayer
-	
+
 	controller._trove = trove
 	controller.Trove = trove
-	
-	controller.GetController = function(_self: Controller, name: string): unknown
-		return assert(_owl, "[Owl] Framework not started.").GetController(name)
-	end
-	
-	controller.GetService = function(_self: Controller, name: string): unknown
-		return assert(_owl, "[Owl] Framework not started.").GetService(name)
-	end
-	
-	controller.CreateLocalSignal = function(_self: any)
-		local sig = Signal.new()
-		trove:Add(sig)
-		return sig
-	end
-	
-	if type(controller.OwlOnCharacterAdded) == "function" then
-		if plr.Character then
-			task.spawn(function()
-				controller:OwlOnCharacterAdded(plr.Character)
-			end)
+
+	local function installHelper(name: string, fn: (...any) -> ...any)
+		if controller[name] ~= nil then
+			Log:Warn("Controller %q defines its own %q: the framework helper with that name is not installed.", controllerName, name)
+			return
 		end
 
-		trove:Add(plr.CharacterAdded:Connect(function(char: Model)
-			controller:OwlOnCharacterAdded(char)
-		end))
-	end
-	
-	if type(controller.OwlOnCharacterRemoving) == "function" then
-		if plr.Character then
-			local charTrove = Trove.new()
-			trove:Add(charTrove)
-
-			charTrove:Add(plr.CharacterRemoving:Connect(function(char: Model)
-				controller:OwlOnCharacterRemoving(char)
-				charTrove:Destroy()
-			end))
-		end
-
-		trove:Add(plr.CharacterAdded:Connect(function(char: Model)
-			local charTrove = Trove.new()
-			trove:Add(charTrove)
-
-			charTrove:Add(plr.CharacterRemoving:Connect(function(removingChar: Model)
-				controller:OwlOnCharacterRemoving(removingChar)
-				charTrove:Destroy()
-			end))
-		end))
-	end
-	
-	if type(controller.OwlOnPlayerCharacterReady) == "function" then
-		local function handleCharacter(plr: Player, char: Model)
-			task.spawn(function()
-				waitForCharacterReady(char)
-				controller:OwlOnPlayerCharacterReady(plr, char)
-			end)
-		end
-
-		for _, plr in ipairs(Players:GetPlayers()) do
-			if plr.Character then
-				handleCharacter(plr, plr.Character)
-			end
-
-			trove:Add(plr.CharacterAdded:Connect(function(char: Model)
-				handleCharacter(plr, char)
-			end))
-		end
-
-		trove:Add(Players.PlayerAdded:Connect(function(plr: Player)
-			trove:Add(plr.CharacterAdded:Connect(function(char: Model)
-				handleCharacter(plr, char)
-			end))
-		end))
-	end
-	
-	if type(controller.OwlOnLocalPlayerReady) == "function" then
-		task.spawn(function()
-			local playerGui = plr:FindFirstChild("PlayerGui")
-
-			if not playerGui then
-				local waiting = true
-
-				task.delay(PlayerGuiTimeout, function()
-					if waiting then
-						Log.warn(
-							"Controller %q: OwlOnLocalPlayerReady is waiting for PlayerGui for over %ds. " ..
-								"Is StarterGui loaded correctly ?",
-							controllerName,
-							PlayerGuiTimeout
-						)
-					end
-				end)
-
-				playerGui = plr:WaitForChild("PlayerGui")
-				waiting = false
-			end
-
-			controller:OwlOnLocalPlayerReady(plr)
-		end)
+		controller[name] = fn
 	end
 
-	if type(controller.OwlOnPlayerLeft) == "function" then
-		trove:Add(Players.PlayerRemoving:Connect(function(plr: Player)
-			controller:OwlOnPlayerLeft(plr)
-		end))
-	end
-	
-	controller.Destroy = function(self: any)
+	installHelper("GetController", function(_self: any, name: string)
+		return _owl.GetController(name)
+	end)
+
+	installHelper("GetService", function(_self: any, name: string)
+		return _owl.GetService(name)
+	end)
+
+	installHelper("CreateLocalSignal", function(_self: any)
+		return trove:Add(Signal.new())
+	end)
+
+	controller._OwlCleanup = function(self: any)
 		if type(self.OwlDestroy) == "function" then
 			pcall(self.OwlDestroy, self)
 		end
@@ -333,65 +248,225 @@ local function bootstrapController(controller: any)
 		self._trove:Destroy()
 	end
 
-	Log.info("Bootstrapped controller %q.", controllerName)
+	if controller.Destroy == nil then
+		controller.Destroy = controller._OwlCleanup
+	end
 end
 
 -- > // Func : Bootstrap \\ < --
 
 function OwlClient.Bootstrap(owl: any)
 	_owl = owl
+
 	local registry = owl._GetControllerRegistry()
 
-	for _, controller in pairs(registry) do
-		bootstrapController(controller)
+	for _, name in ipairs(owl._GetInitOrder()) do
+		bootstrapController(registry[name])
 	end
 
-	local count = 0
-	for _ in pairs(registry) do count += 1 end
-	Log.info("Bootstrapped %d controller(s).", count)
+	return waitForServer():andThen(function(folder: Instance)
+		_commFolder = folder
+		local count = 0
 
-	return waitForCommFolder(CommParent, "Comm", CommFolderTimeout):andThen(function(commFolder)
-		_commFolder = commFolder
-		local serviceCount = 0
-
-		for _, serviceFolder in ipairs(commFolder:GetChildren()) do
-			if serviceFolder:IsA("Folder") then
-				local serviceName = serviceFolder.Name
-				local proxy = getOrCreateServiceProxy(serviceFolder, serviceName)
-
-				owl._InjectClientServiceProxy(serviceName, proxy)
-				serviceCount += 1
-
-				Log.info("Service proxy created: %q.", serviceName)
+		for _, child in ipairs(folder:GetChildren()) do
+			if child:IsA("Folder") and string.sub(child.Name, 1, 2) ~= "__" then
+				owl._InjectClientServiceProxy(child.Name, createServiceProxy(child))
+				count += 1
 			end
 		end
 
-		commFolder.ChildAdded:Connect(function(child: Instance)
-			if child:IsA("Folder") then
-				local serviceName = child.Name
+		_internalComm = ClientComm.new(CommParent, false, InternalNamespace)
 
-				if not _clientComms[serviceName] then
-					local proxy = getOrCreateServiceProxy(child, serviceName)
-					owl._InjectClientServiceProxy(serviceName, proxy)
-					Log.info("Late service proxy created: %q.", serviceName)
+		OwlProfiler._SetReportSender(function(payload: any)
+			_internalComm:GetSignal("ProfilerReport"):Fire(payload)
+		end)
+
+		Log:Info("%d service proxy(ies) ready.", count)
+	end)
+end
+
+-- > // Func : Character Ready \\ < --
+
+local function setupCharacterReady()
+	local playerTroves: {[Player]: any} = {}
+
+	local function trackPlayer(other: Player)
+		if playerTroves[other] then
+			return
+		end
+
+		local trove = Trove.new()
+		local charTrove: any = nil
+		playerTroves[other] = trove
+		_lifecycleTrove:Add(trove)
+
+		local function onCharacter(char: Model)
+			if charTrove then
+				trove:Remove(charTrove)
+			end
+
+			charTrove = trove:Extend()
+
+			charTrove:Add(task.spawn(function()
+				local humanoid = char:WaitForChild("Humanoid", CharacterPartTimeout)
+				local root = humanoid and char:WaitForChild("HumanoidRootPart", CharacterPartTimeout)
+
+				if root and char.Parent then
+					dispatch("OwlOnPlayerCharacterReady", other, char)
 				end
+			end))
+		end
+
+		if other.Character then
+			onCharacter(other.Character)
+		end
+
+		trove:Connect(other.CharacterAdded, onCharacter)
+	end
+
+	for _, other in ipairs(Players:GetPlayers()) do
+		trackPlayer(other)
+	end
+
+	_lifecycleTrove:Connect(Players.PlayerAdded, trackPlayer)
+	_lifecycleTrove:Connect(Players.PlayerRemoving, function(other: Player)
+		local trove = playerTroves[other]
+
+		if trove then
+			playerTroves[other] = nil
+			_lifecycleTrove:Remove(trove)
+		end
+	end)
+end
+
+-- > // Func : Start Lifecycle \\ < --
+
+function OwlClient.StartLifecycle(owl: any)
+	_lifecycleTrove = Trove.new()
+
+	local registry = owl._GetControllerRegistry()
+	local plr = Players.LocalPlayer
+
+	_ordered = {}
+	_usedHooks = {}
+
+	for _, name in ipairs(owl._GetInitOrder()) do
+		local controller = registry[name]
+		table.insert(_ordered, controller)
+
+		for _, hookName in ipairs(ControllerHooks) do
+			if type(controller[hookName]) == "function" then
+				_usedHooks[hookName] = true
+			end
+		end
+	end
+
+	if _usedHooks.OwlOnCharacterAdded then
+		if plr.Character then
+			dispatch("OwlOnCharacterAdded", plr.Character)
+		end
+
+		_lifecycleTrove:Connect(plr.CharacterAdded, function(char: Model)
+			dispatch("OwlOnCharacterAdded", char)
+		end)
+	end
+
+	if _usedHooks.OwlOnCharacterRemoving then
+		_lifecycleTrove:Connect(plr.CharacterRemoving, function(char: Model)
+			dispatch("OwlOnCharacterRemoving", char)
+		end)
+	end
+
+	if _usedHooks.OwlOnPlayerCharacterReady then
+		setupCharacterReady()
+	end
+
+	if _usedHooks.OwlOnLocalPlayerReady then
+		task.spawn(function()
+			plr:WaitForChild("PlayerGui", math.huge)
+			dispatch("OwlOnLocalPlayerReady", plr)
+		end)
+	end
+
+	if _usedHooks.OwlOnPlayerLeft then
+		_lifecycleTrove:Connect(Players.PlayerRemoving, function(other: Player)
+			dispatch("OwlOnPlayerLeft", other)
+		end)
+	end
+
+	_internalComm:GetSignal("ClientReady"):Fire()
+end
+
+-- > // Funcs : Sessions API \\ < --
+
+function OwlClient.GetSessionInfo(plr: Player): SessionInfo?
+	local token = plr:GetAttribute("OwlSession")
+
+	if type(token) ~= "string" then
+		return nil
+	end
+
+	return table.freeze({
+		Token = token,
+		JoinedAt = plr:GetAttribute("OwlJoinedAt") or 0,
+		JobId = if game.JobId ~= "" then game.JobId else "Studio",
+	})
+end
+
+--
+
+function OwlClient.GetPlrByToken(token: string): Player?
+	for _, plr in ipairs(Players:GetPlayers()) do
+		if plr:GetAttribute("OwlSession") == token then
+			return plr
+		end
+	end
+
+	return nil
+end
+
+--
+
+function OwlClient.WaitForPlayerReady(plr: Player)
+	return Promise.new(function(resolve, _reject, onCancel)
+		if plr:GetAttribute("OwlReady") == true then
+			resolve()
+			return
+		end
+
+		local connection: RBXScriptConnection
+		connection = plr:GetAttributeChangedSignal("OwlReady"):Connect(function()
+			if plr:GetAttribute("OwlReady") == true then
+				connection:Disconnect()
+				resolve()
 			end
 		end)
 
-		task.defer(autoWatchClientComponents)
-		print(("[Owl - Client] %d service proxy(ies) ready."):format(serviceCount))
+		onCancel(function()
+			connection:Disconnect()
+		end)
 	end)
 end
 
 -- > // Func : Destroy \\ < --
 
 function OwlClient.Destroy()
-	for _, entry in pairs(_clientComms) do
-		entry._comm:Destroy()
+	if _lifecycleTrove then
+		_lifecycleTrove:Destroy()
+		_lifecycleTrove = nil
 	end
 
-	table.clear(_clientComms)
+	for _, object in ipairs(_remoteObjects) do
+		pcall(object.Destroy, object)
+	end
+
+	table.clear(_remoteObjects)
+	table.clear(_ordered)
+	table.clear(_usedHooks)
+
+	_internalComm = nil
 	_commFolder = nil
+	_owl = nil
 end
 
 return OwlClient

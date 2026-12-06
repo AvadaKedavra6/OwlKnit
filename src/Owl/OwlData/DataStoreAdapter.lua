@@ -1,136 +1,90 @@
+--!strict
 --[[
-				Owl - DataStore Adapter
-				This is a Knit rewrited for be more modern and friendly
-				Made with <3 by Dev_Abrahel | dc: ._morax6_.
+				Owl - Data / DataStore2 adapter
+				Made with <3 by Dev_Abrahel
 --]]
 
 -- > // Variables \\ < --
 
-local Promise = require(script.Parent.Parent.Parent.Libs.Promise)
 local DataStoreService = game:GetService("DataStoreService")
-local DataStore2 = require(script.Parent.Parent.Parent.Libs.DataStore2)
+local HttpService = game:GetService("HttpService")
 
 --
 
+local Libs = script.Parent.Parent.Parent.Libs
+
+local Promise = require(Libs.Promise)
+local Signal = require(Libs.Signal)
+local DataStore2 = require(Libs.DataStore2)
+
 local OwlShared = require(script.Parent.Parent.OwlShared)
+local DataUtil = require(script.Parent.DataUtil)
 local Log = OwlShared.Logger("Data/DataStore2")
 
 --
 
-local LockExpiry = 60
-local _LockKey = "_owlLock"
-local VersionKey = "_version"
-local MaxRetries = 3
-local RetryDelay = 2
+local LockExpiry = 90
+local LockRefresh = 30
+local LockRetries = 6
+local LockRetryDelay = 5
+local GetRetries = 5
+local ServerId = if game.JobId ~= "" then game.JobId else ("Studio-" .. HttpService:GenerateGUID(false))
 
 --
 
 local Adapter = {}
 Adapter.__index = Adapter
+Adapter.Name = "DataStore2"
 
 -- > // Func : New \\ < --
 
-function Adapter.new(storeName: string, defaultData: {[string]: any}, migrations: {[number]: (data: {[string]: any}) -> ()}?)
+function Adapter.new(storeName: string, template: {[string]: any}, migrations: {[number]: any}?)
 	local self = setmetatable({}, Adapter)
 
 	self._storeName = storeName
-	self._default = defaultData
+	self._template = template
 	self._migrations = migrations or {}
-	self._sessions = {}
 
 	local ok, lockStore = pcall(function()
-		return DataStoreService:GetDataStore(storeName .. "_Locks")
+		return DataStoreService:GetDataStore(storeName .. "_OwlLocks")
 	end)
-	
-	self._lockStore = ok and lockStore or nil
+
+	self._lockStore = if ok then lockStore else nil
+
+	if not ok then
+		Log:Warn("Lock store unavailable for %q: profiles are loaded without a session lock.", storeName)
+	end
 
 	return self
 end
 
--- > // Func : Deep Copy \\ < --
+-- > // Func : Update Lock \\ < --
 
-local function deepCopy(t: {[any]: any}): {[any]: any}
-	if type(t) ~= "table" then return t end
-	local copy = {}
-	
-	for k, v in pairs(t) do
-		copy[k] = deepCopy(v)
-	end
-	
-	return copy
-end
-
--- > // Func : Merge Defaults \\ < --
-
-local function mergeDefaults(data: {[string]: any}, defaults: {[string]: any}): {[string]: any}
-	for k, v in pairs(defaults) do
-		if data[k] == nil then
-			if type(v) == "table" then
-				data[k] = deepCopy(v)
-			else
-				data[k] = v
-			end
-		end
-	end
-	
-	return data
-end
-
--- > // Func : Apply Migrations \\ < --
-
-function Adapter:_applyMigrations(data: {[string]: any})
-	local currentVersion = data[VersionKey] or 0
-	local maxVersion = 0
-
-	for v in pairs(self._migrations) do
-		if v > maxVersion then 
-			maxVersion = v 
-		end
+function Adapter:_updateLock(key: string, mode: "Acquire" | "Refresh" | "Release"): boolean
+	if not self._lockStore then
+		return true
 	end
 
-	if currentVersion >= maxVersion then return end
-	Log.info("Migrating profile from v%d to v%d...", currentVersion, maxVersion)
-
-	for v = currentVersion + 1, maxVersion do
-		local fn = self._migrations[v]
-		
-		if type(fn) == "function" then
-			local ok, err = pcall(fn, data)
-			
-			if not ok then
-				Log.warn("Migration v%d failed: %s", v, tostring(err))
-			else
-				Log.info("Migration v%d applied.", v)
-			end
-		end
-	end
-
-	data[VersionKey] = maxVersion
-end
-
--- > // Func : Acquire Lock \\ < --
-
-function Adapter:_acquireLock(userId: number): boolean
-	if not self._lockStore then return true end
-
-	local key = tostring(userId)
-	local jobId = game.JobId
-	local now = os.time()
-	local acquired = false
+	local result = false
 
 	local ok, err = pcall(function()
 		self._lockStore:UpdateAsync(key, function(existing)
-			if not existing then
-				acquired = true
-				return { jobId = jobId, timestamp = now }
+			local now = os.time()
+			local owned = type(existing) == "table" and existing.ServerId == ServerId
+			local expired = type(existing) ~= "table" or (now - (existing.Time or 0)) > LockExpiry
+
+			if mode == "Release" then
+				if owned then
+					result = true
+					return {ServerId = "", Time = 0}
+				end
+
+				return nil
 			end
 
-			local isExpired = (now - (existing.timestamp or 0)) > LockExpiry
-			local isOurs = existing.jobId == jobId
-
-			if isExpired or isOurs then
-				acquired = true
-				return { jobId = jobId, timestamp = now }
+			if owned or (mode == "Acquire" and expired) then
+				result = true
+				return {ServerId = ServerId, Time = now}
 			end
 
 			return nil
@@ -138,122 +92,136 @@ function Adapter:_acquireLock(userId: number): boolean
 	end)
 
 	if not ok then
-		Log.warn("Lock acquisition failed for userId %d: %s", userId, tostring(err))
-		return false
+		Log:Warn("Lock %s failed for %q: %s", string.lower(mode), key, tostring(err))
+		return mode == "Refresh"
 	end
 
-	return acquired
+	return result
 end
 
--- > // Func : Release Lock \\ < --
+-- > // Func : Load \\ < --
 
-function Adapter:_releaseLock(userId: number)
-	if not self._lockStore then return end
-	local key = tostring(userId)
-	
-	pcall(function()
-		self._lockStore:RemoveAsync(key)
-	end)
-end
-
--- > // Func : Save Data \\ < --
-
-function Adapter:_saveData(userId: number)
-	local session = self._sessions[userId]
-	if not session then return end
-
-	local ok, err = pcall(function()
-		session.store:Set(session.data)
-	end)
-
-	if not ok then
-		Log.warn("Save failed for userId %d: %s", userId, tostring(err))
-		error(err)
-	end
-end
-
--- > // Func : Load Data \\ < --
-
-function Adapter:Load(plr: Player): any
+function Adapter:Load(plr: Player, key: string)
 	return Promise.new(function(resolve, reject)
-		local userId = plr.UserId
-		local lockAcquired = false
-		
-		for attempt = 1, MaxRetries do
-			lockAcquired = self:_acquireLock(userId)
-			if lockAcquired then break end
+		local locked = false
 
-			Log.warn("Lock not available for %s (attempt %d/%d), retrying...", plr.Name, attempt, MaxRetries)
-			task.wait(RetryDelay)
+		for _ = 1, LockRetries do
+			if plr.Parent == nil then
+				reject("[Owl - Data] Player left during load.")
+				return
+			end
+
+			locked = self:_updateLock(key, "Acquire")
+
+			if locked then
+				break
+			end
+
+			task.wait(LockRetryDelay)
 		end
 
-		if not lockAcquired then
-			reject(("[Owl - Data] Could not acquire session lock for %s after %d attempts."):format(plr.Name, MaxRetries))
+		if not locked then
+			reject(("[Owl - Data] The profile %q is still locked by another server."):format(key))
 			return
 		end
 
 		if plr.Parent == nil then
-			self:_releaseLock(userId)
-			reject("Player left during lock acquisition.")
+			self:_updateLock(key, "Release")
+			reject("[Owl - Data] Player left during load.")
 			return
 		end
 
 		local store = DataStore2(self._storeName, plr)
-		local data = nil
+		store:SetBackup(GetRetries)
 
-		local loadOk, loadErr = pcall(function()
-			data = store:GetTable(deepCopy(self._default))
-		end)
+		local raw = store:Get(nil)
 
-		if not loadOk then
-			self:_releaseLock(userId)
-			reject(("[Owl - Data] DataStore2 load failed for %s: %s"):format(plr.Name, tostring(loadErr)))
+		if store:IsBackup() then
+			self:_updateLock(key, "Release")
+			reject("[Owl - Data] DataStores are unavailable, the profile could not be loaded.")
 			return
 		end
 
-		mergeDefaults(data, self._default)
-		self:_applyMigrations(data)
+		if raw ~= nil and type(raw) ~= "table" then
+			self:_updateLock(key, "Release")
+			reject(("[Owl - Data] Stored data for %q is not a table."):format(key))
+			return
+		end
 
-		self._sessions[userId] = {
-			store = store,
-			data = data,
-			jobId = game.JobId,
-		}
+		local isNew = raw == nil
+		local data = if raw ~= nil then raw else DataUtil.DeepCopy(self._template)
 
-		Log.info("Profile loaded for %s (v%s).", plr.Name, tostring(data[VersionKey] or 0))
+		DataUtil.Reconcile(data, self._template)
+
+		local ok, err = DataUtil.ApplyMigrations(data, self._migrations, isNew)
+
+		if not ok then
+			self:_updateLock(key, "Release")
+			reject(("[Owl - Data] %s"):format(tostring(err)))
+			return
+		end
+
+		store:Set(data)
+
+		local lost = Signal.new()
+		local active = true
+
+		local refreshThread = task.spawn(function()
+			while active do
+				task.wait(LockRefresh)
+
+				if not active then
+					break
+				end
+
+				if not self:_updateLock(key, "Refresh") then
+					active = false
+					lost:Fire()
+				end
+			end
+		end)
+
+		local function save()
+			return Promise.new(function(resolveSave, rejectSave)
+				store:Set(data)
+
+				local success, result = store:SaveAsync():await()
+
+				if success then
+					resolveSave()
+				else
+					rejectSave(result)
+				end
+			end)
+		end
 
 		resolve({
-			data = data,
-			
-			onSave = function()
-				self:_saveData(userId)
-			end,
-			
-			onRelease = function()
-				local session = self._sessions[userId]
-				
-				if session then
-					pcall(function() self:_saveData(userId) end)
-					self:_releaseLock(userId)
-					self._sessions[userId] = nil
+			Data = data,
+			IsNew = isNew,
+			Lost = lost,
+
+			Save = function()
+				if not active then
+					return Promise.reject("[Owl - Data] The session is not active anymore.")
 				end
+
+				return save()
+			end,
+
+			Release = function()
+				if not active then
+					return Promise.resolve()
+				end
+
+				active = false
+				pcall(task.cancel, refreshThread)
+
+				return save():finally(function()
+					self:_updateLock(key, "Release")
+				end)
 			end,
 		})
 	end)
-end
-
--- > // Func : Save All \\ < --
-
-function Adapter:SaveAll()
-	for userId in pairs(self._sessions) do
-		local ok, err = pcall(function()
-			self:_saveData(userId)
-		end)
-		
-		if not ok then
-			Log.warn("SaveAll failed for userId %d: %s", userId, tostring(err))
-		end
-	end
 end
 
 return Adapter

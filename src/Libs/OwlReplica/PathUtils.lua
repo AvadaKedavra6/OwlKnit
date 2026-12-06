@@ -1,108 +1,176 @@
+--!strict
 --[[
 				OwlReplica - PathUtils
-				This is a Replica rewrite
-				Made with <3 by Dev_Abrahel | dc: ._morax6_.
+				Made with <3 by Dev_Abrahel
 --]]
 
 -- > // Variables \\ < --
 
 local Types = require(script.Parent.Types)
+
 type Path = Types.Path
+type PathArray = Types.PathArray
 
 --
 
+local CacheLimit = 1000
 local PathUtils = {}
 
--- > // Func : Resolve \\ < --
+local _cache: {[string]: PathArray} = {}
+local _cacheSize = 0
 
-function PathUtils.Resolve(root: {[any]: any}, path: Path): (({[any]: any})?, (string | number)?)
-	if #path == 0 then
-		return nil, nil
+-- > // Func : Normalize \\ < --
+
+function PathUtils.Normalize(path: Path): PathArray
+	if type(path) == "table" then
+		return path
 	end
 
-	local current = root
-	for i = 1, #path - 1 do
-		local key = path[i]
-		local next_value = current[key]
-
-		if type(next_value) ~= "table" then
-			warn(`[OwlReplica] Invalid path, "{tostring(key)}" is not a table.`)
-			return nil, nil
-		end
-
-		current = next_value
+	if type(path) ~= "string" then
+		error(("[OwlReplica] Invalid path %s: use {\"Stats\", \"Coins\"} or \"Stats.Coins\"."):format(tostring(path)), 3)
 	end
 
-	return current, path[#path]
+	if path == "" then
+		return {}
+	end
+
+	local cached = _cache[path]
+
+	if cached then
+		return cached
+	end
+
+	local parts = {}
+
+	for segment in string.gmatch(path, "[^%.]+") do
+		table.insert(parts, if string.match(segment, "^%d+$") then tonumber(segment) :: any else segment)
+	end
+
+	if _cacheSize >= CacheLimit then
+		table.clear(_cache)
+		_cacheSize = 0
+	end
+
+	_cache[path] = table.freeze(parts)
+	_cacheSize += 1
+
+	return parts
 end
 
 -- > // Func : Get \\ < --
 
-function PathUtils.Get(root: {[any]: any}, path: Path): any
-	if #path == 0 then
-		return root
+function PathUtils.Get(root: {[any]: any}, path: PathArray, depth: number?): any
+	local cursor: any = root
+
+	for i = 1, depth or #path do
+		if type(cursor) ~= "table" then
+			return nil
+		end
+
+		cursor = cursor[path[i]]
 	end
 
-	local parent, key = PathUtils.Resolve(root, path)
-	if parent == nil then
-		return nil
-	end
-
-	return parent[key :: any]
+	return cursor
 end
 
 -- > // Func : Set \\ < --
 
-function PathUtils.Set(root: {[any]: any}, path: Path, value: any): any
-	local parent, key = PathUtils.Resolve(root, path)
+function PathUtils.Set(root: {[any]: any}, path: PathArray, value: any): any
+	assert(#path > 0, "[OwlReplica] Cannot replace the root of a replica: set its keys instead.")
 
-	if parent == nil then
-		return nil
+	local parent = root
+
+	for i = 1, #path - 1 do
+		local key = path[i]
+		local nextValue = parent[key]
+
+		if nextValue == nil then
+			nextValue = {}
+			parent[key] = nextValue
+		elseif type(nextValue) ~= "table" then
+			error(("[OwlReplica] Invalid path %s: %q is not a table."):format(PathUtils.ToString(path), tostring(key)), 0)
+		end
+
+		parent = nextValue
 	end
 
-	local old_value = parent[key :: any]
-	parent[key :: any] = value
+	local last = path[#path]
+	local old = parent[last]
+	parent[last] = value
 
-	return old_value
+	return old
 end
 
--- > // Funcs : Arrays \\ < --
+-- > // Func : Get Table \\ < --
 
-function PathUtils.ArrayInsert(root: {[any]: any}, path: Path, value: any): number
-	local array = PathUtils.Get(root, path)
-	assert(type(array) == "table", `[OwlReplica] ArrayInsert: path is not a table.`)
+function PathUtils.GetTable(root: {[any]: any}, path: PathArray, method: string): {[any]: any}
+	if #path == 0 then
+		return root
+	end
 
-	local new_index = #array + 1
-	array[new_index] = value
+	local value = PathUtils.Get(root, path)
 
-	return new_index
+	if value == nil then
+		value = {}
+		PathUtils.Set(root, path, value)
+	end
+
+	if type(value) ~= "table" then
+		error(("[OwlReplica] %s: %s is not a table."):format(method, PathUtils.ToString(path)), 0)
+	end
+
+	return value
+end
+
+-- > // Func : Append \\ < --
+
+function PathUtils.Append(path: PathArray, key: string | number): PathArray
+	local copy = table.clone(path)
+	table.insert(copy, key)
+
+	return copy
+end
+
+-- > // Funcs : Keys \\ < --
+
+function PathUtils.ToKey(path: PathArray, depth: number?): string
+	local count = depth or #path
+	local parts = table.create(count)
+
+	for i = 1, count do
+		parts[i] = tostring(path[i])
+	end
+
+	return table.concat(parts, "\0")
 end
 
 --
 
-function PathUtils.ArraySet(root: {[any]: any}, path: Path, index: number, value: any): any
-	local array = PathUtils.Get(root, path)
-	assert(type(array) == "table", `[OwlReplica] ArraySet: path is not a table.`)
+function PathUtils.ToString(path: PathArray): string
+	local parts = table.create(#path)
 
-	local old_value = array[index]
-	array[index] = value
+	for i, key in ipairs(path) do
+		parts[i] = tostring(key)
+	end
 
-	return old_value
+	return table.concat(parts, ".")
 end
 
 --
 
-function PathUtils.ArrayRemove(root: {[any]: any}, path: Path, index: number): any
-	local array = PathUtils.Get(root, path)
-	assert(type(array) == "table", `[OwlReplica] ArrayRemove: path is not a table.`)
+function PathUtils.PrefixKeys(path: PathArray): {string}
+	local keys = table.create(#path)
 
-	local removed = table.remove(array, index)
-	return removed
+	for i = 1, #path do
+		keys[i] = PathUtils.ToKey(path, i)
+	end
+
+	return keys
 end
 
--- > // Func : Equals \\ < --
+-- > // Funcs : Compare \\ < --
 
-function PathUtils.Equals(a: Path, b: Path): boolean
+function PathUtils.Equals(a: PathArray, b: PathArray): boolean
 	if #a ~= #b then
 		return false
 	end
@@ -116,9 +184,9 @@ function PathUtils.Equals(a: Path, b: Path): boolean
 	return true
 end
 
--- > // Func : Starts With \\ < --
+--
 
-function PathUtils.StartsWith(path: Path, prefix: Path): boolean
+function PathUtils.StartsWith(path: PathArray, prefix: PathArray): boolean
 	if #prefix > #path then
 		return false
 	end
@@ -130,32 +198,6 @@ function PathUtils.StartsWith(path: Path, prefix: Path): boolean
 	end
 
 	return true
-end
-
--- > // Func : To Key \\ < --
-
-function PathUtils.ToKey(path: Path): string
-	local parts = table.create(#path)
-
-	for i, v in ipairs(path) do
-		parts[i] = tostring(v)
-	end
-
-	return table.concat(parts, "\0")
-end
-
--- > // Func : Prefix Keys \\ < --
-
-function PathUtils.PrefixKeys(path: Path): {string}
-	local keys = table.create(#path)
-	local acc = ""
-
-	for i, v in ipairs(path) do
-		acc = if i == 1 then tostring(v) else acc .. "\0" .. tostring(v)
-		keys[i] = acc
-	end
-
-	return keys
 end
 
 return PathUtils

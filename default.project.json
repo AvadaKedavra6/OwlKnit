@@ -1,11 +1,6 @@
 {
   "name": "OwlKnit",
   "tree": {
-    "$className": "DataModel",
-    "ReplicatedStorage": {
-      "OwlKnit": {
-        "$path": "src"
-      }
-    }
+    "$path": "src"
   }
 }

@@ -1,32 +1,47 @@
+--!strict
 --[[
 				Owl - Main
-				This is a Knit rewrited for be more modern and friendly
-				Made with <3 by Dev_Abrahel | dc: ._morax6_.
+				Registration, lifecycle, reflection and metrics.
+				Made with <3 by Dev_Abrahel
 --]]
 
 -- > // Variables \\ < --
 
 local RunService = game:GetService("RunService")
+local Players = game:GetService("Players")
 
 --
 
 local IsServer = RunService:IsServer()
-local IsClient = RunService:IsClient()
+local IsClient = not IsServer
 
 --
 
-local Promise = require(script.Parent.Libs.Promise)
-local Signal = require(script.Parent.Libs.Signal)
-local Trove = require(script.Parent.Libs.Trove)
-local Timer = require(script.Parent.Libs.Timer)
+local Libs = script.Parent.Libs
+local MiddlewareFolder = script.Parent.Middleware
+
+local Promise = require(Libs.Promise)
+local Signal = require(Libs.Signal)
+local Trove = require(Libs.Trove)
+local Timer = require(Libs.Timer)
 
 local OwlShared = require(script.OwlShared)
+local OwlComponent = require(script.OwlComponent)
+local OwlScheduler = require(script.OwlScheduler)
+local OwlProfiler = require(script.OwlProfiler)
+local OwlTest = require(script.OwlTest)
+local OwlHooks = require(script.OwlHooks)
+local OwlError = require(script.OwlError)
+local OwlProfileTypes = require(script.OwlData.OwlProfile)
+
+local OwlServer = if IsServer then require(script.OwlServer) else nil
+local OwlClient = if IsClient then require(script.OwlClient) else nil
+
 local Log = OwlShared.Logger("Owl")
-local AddonLog = OwlShared.Logger("Addons")
 
 -- > // Types \\ < --
 
-export type MiddlewareFn = (plr: Player, args: {any}) -> (boolean, ...unknown)
+export type MiddlewareFn = (plr: Player, args: {any}) -> (boolean, ...any)
 export type Middleware = {MiddlewareFn}
 
 --
@@ -39,10 +54,14 @@ export type GlobalMiddleware = {
 --
 
 export type DataConfig = {
-	Backend: "ProfileStore" | "DataStore2",
+	Backend: ("ProfileStore" | "DataStore2")?,
 	AutoSave: boolean?,
 	SaveInterval: number?,
+	KickOnLoadFail: boolean?,
+	KickMessage: string?,
 }
+
+export type Profile = OwlProfileTypes.Profile
 
 --
 
@@ -51,94 +70,79 @@ export type StartConfig = {
 	InitTimeout: number?,
 	StartTimeout: number?,
 	GlobalMiddleware: GlobalMiddleware?,
+	SafePayloads: boolean?,
 	Data: DataConfig?,
+	Profiler: boolean?,
+	DevWarnings: boolean?,
+	Tests: TestConfig?,
+	Flags: boolean?,
+	WarnUnknownHooks: boolean?,
+	DebugRemoteNames: boolean?,
 }
+
+--
+
+export type LoadOptions = OwlShared.LoadOptions
+export type Dependency = string | {Name: string}
 
 --
 
 export type ServiceConfig = {
 	Name: string,
-	Dependencies: {string}?,
-	Middleware: {Inbound: Middleware?, Outbound: Middleware?}?,
-	Client: {[string]: unknown}?,
-	OwlInit: ((self: RegisteredService) -> ())?,
-	OwlStart: ((self: RegisteredService) -> ())?,
-	OwlDestroy: ((self: RegisteredService) -> ())?,
-	OwlOnPlayerAdded: ((self: RegisteredService, plr: Player) -> ())?,
-	OwlOnPlayerRemoving: ((self: RegisteredService, plr: Player) -> ())?,
-	OwlOnCharacterAdded: ((self: RegisteredService, plr: Player, char: Model) -> ())?,
-	OwlOnCharacterRemoving: ((self: RegisteredService, plr: Player, char: Model) -> ())?,
-	OwlOnSpawnReady: ((self: RegisteredService, plr: Player, char: Model) -> ())?,
+	Dependencies: {Dependency}?,
+	Middleware: GlobalMiddleware?,
+	Client: {[string]: any}?,
 	Version: string?,
-	[string]: unknown,
+	OwlInit: ((self: any) -> ())?,
+	OwlStart: ((self: any) -> ())?,
+	OwlDestroy: ((self: any) -> ())?,
+	OwlOnPlayerAdded: ((self: any, plr: Player) -> ())?,
+	OwlOnPlayerReady: ((self: any, plr: Player) -> ())?,
+	OwlOnPlayerRemoving: ((self: any, plr: Player) -> ())?,
+	OwlOnCharacterAdded: ((self: any, plr: Player, char: Model) -> ())?,
+	OwlOnCharacterRemoving: ((self: any, plr: Player, char: Model) -> ())?,
+	OwlOnSpawnReady: ((self: any, plr: Player, char: Model) -> ())?,
+	OwlOnProfileLoaded: ((self: any, plr: Player, profile: any) -> ())?,
+	[string]: any,
 }
 
 --
 
 export type ControllerConfig = {
 	Name: string,
-	Dependencies: {string}?,
-	OwlInit: ((self: RegisteredController) -> ())?,
-	OwlStart: ((self: RegisteredController) -> ())?,
+	Dependencies: {Dependency}?,
 	Version: string?,
-	[string]: unknown,
+	OwlInit: ((self: any) -> ())?,
+	OwlStart: ((self: any) -> ())?,
+	OwlDestroy: ((self: any) -> ())?,
+	OwlOnCharacterAdded: ((self: any, char: Model) -> ())?,
+	OwlOnCharacterRemoving: ((self: any, char: Model) -> ())?,
+	OwlOnPlayerCharacterReady: ((self: any, plr: Player, char: Model) -> ())?,
+	OwlOnLocalPlayerReady: ((self: any, plr: Player) -> ())?,
+	OwlOnPlayerLeft: ((self: any, plr: Player) -> ())?,
+	[string]: any,
 }
 
 --
 
-type TroveLike = {Destroy: (self: TroveLike) -> ()}
-type CommLike = {Destroy: (self: CommLike) -> ()}
-export type ServiceProxy = {[string]: unknown}
+export type RegisteredService = {[string]: any}
+export type RegisteredController = {[string]: any}
+export type ServiceProxy = {[string]: any}
 
 --
 
-type RegisteredService = {
-	Name: string,
-	Dependencies: {string},
-	Middleware: {Inbound: Middleware, Outbound: Middleware},
-	Client: {[string]: unknown},
-	OwlInit: ((self: RegisteredService) -> ())?,
-	OwlStart: ((self: RegisteredService) -> ())?,
-	OwlDestroy: ((self: RegisteredService) -> ())?,
-	OwlOnPlayerAdded: ((self: RegisteredService, plr: Player) -> ())?,
-	OwlOnPlayerRemoving: ((self: RegisteredService, plr: Player) -> ())?,
-	OwlOnCharacterAdded: ((self: RegisteredService, plr: Player, char: Model) -> ())?,
-	OwlOnCharacterRemoving: ((self: RegisteredService, plr: Player, char: Model) -> ())?,
-	OwlOnSpawnReady: ((self: RegisteredService, plr: Player, char: Model) -> ())?,
-	Version: string?,
-	_comm: CommLike?,
-	_trove: TroveLike?,
-	_remoteKinds: {[string]: "Signal" | "Property" | "Function"}?,
-	[string]: unknown,
-}
-
---
-
-type RegisteredController = {
-	Name: string,
-	Dependencies: {string},
-	OwlInit: ((self: RegisteredController) -> ())?,
-	OwlStart: ((self: RegisteredController) -> ())?,
-	Version: string?,
-	[string]: unknown,
-}
-
---
-
-type LifecycleItem = {
-	Name: string,
-	Dependencies: {string},
-	OwlInit: ((self: LifecycleItem) -> ())?,
-	OwlStart: ((self: LifecycleItem) -> ())?,
-}
+export type FrameworkState = "Idle" | "Starting" | "Started" | "Failed"
+export type ItemState = "Pending" | "Initializing" | "Initialized" | "Starting" | "Running" | "Started" | "Failed"
 
 --
 
 export type ItemMetrics = {
+	State: ItemState,
+	Started: boolean,
 	InitTime: number?,
 	StartTime: number?,
 	MemoryKb: number?,
-	Started: boolean?,
+	Error: string?,
 }
 
 --
@@ -146,12 +150,14 @@ export type ItemMetrics = {
 export type ServiceInfo = {
 	Name: string,
 	Dependencies: {string},
+	State: ItemState,
 	Started: boolean,
 	InitTime: number?,
 	StartTime: number?,
 	Hooks: {string},
 	ClientRemotes: {string},
 	Memory: number?,
+	Error: string?,
 	Version: string,
 }
 
@@ -160,11 +166,13 @@ export type ServiceInfo = {
 export type ControllerInfo = {
 	Name: string,
 	Dependencies: {string},
+	State: ItemState,
 	Started: boolean,
 	InitTime: number?,
 	StartTime: number?,
 	Hooks: {string},
 	Memory: number?,
+	Error: string?,
 	Version: string,
 }
 
@@ -175,6 +183,7 @@ export type MetricsSummary = {
 	ServicesStarted: number,
 	Controllers: number,
 	ControllersStarted: number,
+	Failed: number,
 	ComponentClasses: number,
 	ComponentInstances: number,
 	Signals: number,
@@ -188,8 +197,9 @@ export type MetricsSummary = {
 }
 
 --
- 
+
 export type ServiceMetrics = {
+	State: ItemState,
 	Init: number?,
 	Start: number?,
 	Memory: number?,
@@ -199,8 +209,9 @@ export type ServiceMetrics = {
 }
 
 --
- 
+
 export type ControllerMetrics = {
+	State: ItemState,
 	Init: number?,
 	Start: number?,
 	Memory: number?,
@@ -208,671 +219,859 @@ export type ControllerMetrics = {
 
 --
 
-export type AddonAPI = {
-	Version: string,
-	Config: StartConfig,
-	Util: {[string]: unknown},
-	CreateService: (config: ServiceConfig) -> RegisteredService,
-	CreateController: (config: ControllerConfig) -> RegisteredController,
-	CreateSignal: (opts: {unreliable: boolean?, inbound: Middleware?, outbound: Middleware?}?) -> unknown,
-	CreateProperty: (initialValue: unknown, opts: {inbound: Middleware?, outbound: Middleware?}?) -> unknown,
-	GetService: (name: string) -> unknown,
-	GetController: (name: string) -> unknown,
-	GetProvider: (slotName: string) -> Addon?,
-	GetAddon: (name: string) -> Addon?,
-	Reflection: {[string]: unknown},
-	Metrics: {[string]: unknown},
-	Trove: TroveLike,
-	Logger: OwlShared.LoggerInstance,
+export type RateLimitOption = number | {[string]: any}
+
+export type RemoteOptions = {
+	Args: {any}?,
+	Returns: {any}?,
+	RateLimit: RateLimitOption?,
+	Inbound: Middleware?,
+	Outbound: Middleware?,
 }
 
 --
 
-export type AddonHooks = {
-	Init: ((self: Addon, owl: AddonAPI) -> ())?,
-	OnServiceRegistered: ((self: Addon, service: RegisteredService) -> ())?,
-	OnControllerRegistered: ((self: Addon, controller: RegisteredController) -> ())?,
-	OnFrameworkStarting: ((self: Addon) -> ())?,
-	OnFrameworkStarted: ((self: Addon) -> ())?,
-	OnFrameworkDestroying: ((self: Addon) -> ())?,
+export type SignalOptions = {
+	Unreliable: boolean?,
+	Args: {any}?,
+	RateLimit: RateLimitOption?,
+	Inbound: Middleware?,
+	Outbound: Middleware?,
 }
+
+export type ClientError = OwlError.OwlError
 
 --
 
-export type Addon = {
+export type HintContext = "Require" | "OwlInit" | "OwlStart" | "OwlDestroy" | "Hook" | "Remote" | "Component" | "Middleware"
+
+--
+
+export type ServiceBase = {
 	Name: string,
-	Priority: number?,
-	Dependencies: {string}?,
-	OptionalDependencies: {string}?,
-	OwlVersion: string?,
-	Provides: string?,
-	Version: string?,
-	Author: string?,
-	Description: string?,
-	Hooks: AddonHooks,
-	[string]: unknown,
+	Trove: any,
+	Client: {[string]: any},
+	GetService: (self: any, name: string) -> any,
+	CreateLocalSignal: (self: any) -> any,
+	Destroy: (self: any) -> (),
 }
 
---
-
-type AddonMetrics = {
-	InitTime: number?,
-	InitError: string?,
-	Started: boolean,
-}
-
---
-
-export type AddonInfo = {
+export type ControllerBase = {
 	Name: string,
-	Version: string,
-	Author: string,
-	Description: string,
-	Dependencies: {string},
-	OptionalDependencies: {string},
-	Provides: string?,
-	Started: boolean,
-	InitTime: number?,
-	InitError: string?,
+	Trove: any,
+	GetService: (self: any, name: string) -> any,
+	GetController: (self: any, name: string) -> any,
+	CreateLocalSignal: (self: any) -> any,
+	Destroy: (self: any) -> (),
 }
 
--- > // Others Variables \\ < --
+--
 
-local _started = false
-local _starting = false
-local _registrationLocked = false
-local _services: {[string]: RegisteredService} = {}
-local _controllers: {[string]: RegisteredController} = {}
-local _tokens: {[Player]: string} = {}
-local _addons: {Addon} = {}
-local _metrics: {[string]: ItemMetrics} = {}
-local _addonMetrics: {[string]: AddonMetrics} = {}
-local _addonTroves: {[string]: TroveLike} = {} 
+export type ServerSignal = {
+	Fire: (self: any, plr: Player, ...any) -> (),
+	FireAll: (self: any, ...any) -> (),
+	FireExcept: (self: any, ignore: Player, ...any) -> (),
+	FireFor: (self: any, players: {Player}, ...any) -> (),
+	FireFilter: (self: any, predicate: (plr: Player, ...any) -> boolean, ...any) -> (),
+	Connect: (self: any, fn: (plr: Player, ...any) -> ()) -> any,
+}
+
+export type ServerProperty<T> = {
+	Set: (self: any, value: T) -> (),
+	SetFor: (self: any, plr: Player, value: T) -> (),
+	SetForList: (self: any, players: {Player}, value: T) -> (),
+	SetFilter: (self: any, predicate: (plr: Player, value: T) -> boolean, value: T) -> (),
+	ClearFor: (self: any, plr: Player) -> (),
+	Get: (self: any) -> T,
+	GetFor: (self: any, plr: Player) -> T,
+}
 
 --
 
-local _onStartSignal = Signal.new()
+export type ClientSignal = {
+	Connect: (self: any, fn: (...any) -> ()) -> any,
+	Fire: (self: any, ...any) -> (),
+}
 
---
+export type ClientProperty<T> = {
+	Get: (self: any) -> T,
+	Observe: (self: any, fn: (value: T) -> ()) -> any,
+	Changed: any,
+}
 
-local Owl = {}
+export type TestConfig = OwlTest.TestConfig
 
-Owl.Version = "1.1.2"
+-- > // Constants \\ < --
 
-Owl.Config = {
+local DefaultConfig: StartConfig = {
 	Verbose = false,
 	InitTimeout = 30,
-	StartTimeout = 30,
+	StartTimeout = 0,
 	GlobalMiddleware = {
 		Inbound = {},
 		Outbound = {},
 	},
+	SafePayloads = true,
 	Data = {
 		Backend = "ProfileStore",
 		AutoSave = true,
 		SaveInterval = 60,
-	}
-} :: StartConfig
+		KickOnLoadFail = true,
+	},
+	Profiler = false,
+	DevWarnings = RunService:IsStudio(),
+	Tests = nil,
+	Flags = false,
+	WarnUnknownHooks = true,
+	DebugRemoteNames = false,
+}
+
+--
+
+local ConfigKeys = {
+	Verbose = true,
+	InitTimeout = true,
+	StartTimeout = true,
+	GlobalMiddleware = true,
+	SafePayloads = true,
+	Data = true,
+	Profiler = true,
+	DevWarnings = true, 
+	Tests = true,
+	Flags = true,
+	WarnUnknownHooks = true,
+	DebugRemoteNames = true,
+}
+
+--
+
+local ServiceHookNames = {
+	"OwlInit", "OwlStart", "OwlDestroy",
+	"OwlOnPlayerAdded", "OwlOnPlayerReady", "OwlOnPlayerRemoving",
+	"OwlOnCharacterAdded", "OwlOnCharacterRemoving",
+	"OwlOnSpawnReady", "OwlOnProfileLoaded",
+}
+
+local ControllerHookNames = {
+	"OwlInit", "OwlStart", "OwlDestroy",
+	"OwlOnCharacterAdded", "OwlOnCharacterRemoving",
+	"OwlOnPlayerCharacterReady", "OwlOnLocalPlayerReady", "OwlOnPlayerLeft",
+}
+
+-- > // States \\ < --
+
+local _state: FrameworkState = "Idle"
+local _services: {[string]: RegisteredService} = {}
+local _controllers: {[string]: RegisteredController} = {}
+local _metrics: {[string]: ItemMetrics} = {}
+local _order: {string} = {}
+local _onStartSignal = Signal.new()
+local _overrides: {Service: {[string]: any}, Controller: {[string]: any}} = {Service = {}, Controller = {}}
+local _initializing: string? = nil
+local _warnedEarly: {[string]: boolean} = {}
+local SlowInitWarnAfter = 2
+
+-- > // Owl \\ < --
+
+local Owl = {}
+
+Owl.Version = "1.2.0"
+Owl.Config = OwlShared.DeepClone(DefaultConfig) :: StartConfig
 
 Owl.Util = {
+	-- > // Core libs \\ < --
 	Signal = Signal,
 	Promise = Promise,
 	Trove = Trove,
 	Timer = Timer,
-	TypeChecker = require(script.Parent.Middleware.TypeChecker),
-	RateLimiter = require(script.Parent.Middleware.RateLimiter),
-	Component = require(script.OwlComponent),
-	Data = IsServer and require(script.OwlData) or nil,
-	Action = IsClient and require(script.OwlAction) or nil,
-	Logger = OwlShared.Logger,
-	Scheduler = require(script.OwlScheduler),
-	Replica = require(script.Parent.Libs.OwlReplica),
-	ListenerGroup = require(script.Parent.Libs.OwlReplica.ListenerGroup), -- > // It's come from Replica
+	Option = require(Libs.Option),
+	TableUtil = require(Libs.TableUtil),
+	EnumList = require(Libs.EnumList),
+	Symbol = require(Libs.Symbol),
+	Streamable = require(Libs.Streamable),
+	KnitComponent = require(Libs.Component), -- > // Sleitnick's Component, for projects migrating from Knit
+	Input = if IsClient then require(Libs.Input) else nil,
+
+	-- > // Owl modules \\ < --
+	TypeChecker = require(MiddlewareFolder.TypeChecker),
+	RateLimiter = require(MiddlewareFolder.RateLimiter),
+	Component = OwlComponent,
+	Scheduler = OwlScheduler,
+	Profiler = OwlProfiler,
 	Flags = require(script.OwlFlag),
+	Replica = require(Libs.OwlReplica),
+	ListenerGroup = require(Libs.OwlReplica.ListenerGroup),
+	Logger = OwlShared.Logger,
+	Data = if IsServer then require(script.OwlData) else nil,
+	Action = if IsClient then require(script.OwlAction) else nil,
 }
 
--- > // Funcs : Parse Version \\ < --
+Owl.Hooks = OwlHooks
+Owl.Hints = require(script.OwlHints)
+Owl.Test = OwlTest
+OwlTest._Bind(Owl)
 
-local function parseVersion(v: string): (number, number, number)
-	local major, minor, patch = v:match("(%d+)%.?(%d*)%.?(%d*)")
-	return tonumber(major) or 0, tonumber(minor) or 0, tonumber(patch) or 0
-end
+-- > // Func : Get Metrics Entry \\ < --
 
---
+local function getMetrics(name: string): ItemMetrics
+	local metrics = _metrics[name]
 
-local function compareVersions(a: string, b: string): number
-	local aMaj, aMin, aPat = parseVersion(a)
-	local bMaj, bMin, bPat = parseVersion(b)
- 
-	if aMaj ~= bMaj then return if aMaj < bMaj then -1 else 1 end
-	if aMin ~= bMin then return if aMin < bMin then -1 else 1 end
-	if aPat ~= bPat then return if aPat < bPat then -1 else 1 end
-
-	return 0
-end
-
--- > // Func : Check Requirements \\ < --
-
-local function checkVersionRequirement(requirement: string, actual: string): boolean
-	local op, version = requirement:match("^([<>=]*)%s*(.+)$")
-	if not version then return false end
-
-	op = if op ~= "" then op else "="
-	local cmp = compareVersions(actual, version)
-	
-	if op == ">=" then 
-		return cmp >= 0
-	elseif op == "<=" then 
-		return cmp <= 0
-	elseif op == ">" then 
-		return cmp > 0
-	elseif op == "<" then 
-		return cmp < 0
-	elseif op == "=" or op == "==" then 
-		return cmp == 0
+	if not metrics then
+		metrics = {State = "Pending", Started = false}
+		_metrics[name] = metrics
 	end
- 
-	return false
+
+	return metrics
 end
 
--- > // Func : Fire Addon Hook \\ < --
+-- > // Func : Unknown Item Error \\ < --
 
-local function fireAddonHook(hookName: string, ...: unknown)
-	local sorted = table.clone(_addons)
-	table.sort(sorted, function(a, b)
-		return (a.Priority or 0) < (b.Priority or 0)
-	end)
- 
-	for _, addon in ipairs(sorted) do
-		local hook = (addon.Hooks :: any)[hookName]
- 
-		if type(hook) == "function" then
-			local ok, err = pcall(hook, addon, ...)
- 
-			if not ok then
-				AddonLog.warn("Addon %q errored on hook %q: %s", addon.Name, hookName, tostring(err))
-			end
+local function unknownItemError(kind: string, name: string, registry: {[string]: any})
+	local names = {}
+
+	for key in pairs(registry) do
+		table.insert(names, key)
+	end
+
+	table.sort(names)
+
+	local suggestion = OwlShared.ClosestMatch(tostring(name), names)
+	local hint = if suggestion then (" Did you mean %q ?"):format(suggestion) else ""
+
+	error(("[Owl] %s %q does not exist.%s"):format(kind, tostring(name), hint), 3)
+end
+
+-- > // Func : Normalize Dependencies \\ < --
+
+local function normalizeDependencies(owner: string, deps: any): {string}
+	local result: {string} = {}
+
+	if deps == nil then
+		return result
+	end
+
+	if type(deps) ~= "table" then
+		error(("[Owl] %q: Dependencies must be a table."):format(owner), 3)
+	end
+
+	for i, dep in ipairs(deps) do
+		if type(dep) == "string" then
+			table.insert(result, dep)
+		elseif type(dep) == "table" and type(dep.Name) == "string" then
+			table.insert(result, dep.Name)
+		else
+			error(("[Owl] %q: Dependencies[%d] must be a name or a service/controller table."):format(owner, i), 3)
 		end
 	end
+
+	return result
 end
 
--- > // Func : Register Addon \\ < --
+-- > // Func : Get Components \\ < --
 
-function Owl.RegisterAddon(addon: Addon): Addon
-	assert(type(addon.Name) == "string" and #addon.Name > 0, "[Owl] Addon must have a non empty 'Name'.")
-	assert(type(addon.Hooks) == "table", "[Owl] Addon must have a 'Hooks' table.")
-	assert(not _started and not _starting, ("[Owl] Cannot register addon %q after Owl.Start() has been called."):format(addon.Name))
- 
-	for _, existing in ipairs(_addons) do
-		assert(existing.Name ~= addon.Name, ("[Owl] An addon named %q is already registered."):format(addon.Name))
+function Owl.Util.GetComponents(tag: string): {any}
+	return OwlComponent.GetAllByTag(tag)
+end
+
+-- > // Func : Early Access \\ < --
+
+local function checkEarlyAccess(kind: string, name: string)
+	if not (Owl.Config.DevWarnings and _state == "Starting" and _initializing and _initializing ~= name) then
+		return
 	end
- 
-	if addon.OwlVersion then
-		assert(
-			checkVersionRequirement(addon.OwlVersion, Owl.Version),
-			("[Owl] Addon %q requires Owl %s, but this project runs Owl %s."):format(addon.Name, addon.OwlVersion, Owl.Version)
-		)
+
+	local metrics = _metrics[name]
+
+	if not metrics or metrics.State ~= "Pending" then
+		return
 	end
- 
-	table.insert(_addons, addon)
-	AddonLog.info("Addon %q registered (priority %d).", addon.Name, addon.Priority or 0)
- 
-	return addon
-end
 
--- > // Func : GetAddon \\ < --
- 
-function Owl.GetAddon(name: string): Addon?
-	for _, addon in ipairs(_addons) do
-		if addon.Name == name then
-			return addon
-		end
+	local key = (_initializing :: string) .. ">" .. name
+
+	if _warnedEarly[key] then
+		return
 	end
- 
-	return nil
-end
 
--- > // Func : Build API for addon \\ < --
-
-local function buildAddonAPI(addon: Addon): AddonAPI
-	local shared = (Owl :: any) :: AddonAPI
- 
-	local addonTrove = Trove.new()
-	_addonTroves[addon.Name] = addonTrove
- 
-	local api = setmetatable({
-		Trove = addonTrove,
-		Logger = OwlShared.Logger("Addon." .. addon.Name),
-	}, {__index = shared})
- 
-	return (api :: any) :: AddonAPI
-end
-
--- > // Func : Run Adddon Inits \\ < --
-
-local function runAddonInits(sortedNames: {string})
-	return Promise.new(function(resolve)
-		local items: {Addon} = {}
-		for _, name in ipairs(sortedNames) do
-			local addon = Owl.GetAddon(name)
-
-			if addon then
-				table.insert(items, addon)
-			end
-		end
- 
-		if #items == 0 then
-			resolve()
-			return
-		end
- 
-		local timedOut = false
-		local timeoutThread = task.delay(Owl.Config.InitTimeout, function()
-			timedOut = true
-			AddonLog.warn("Addon Init phase exceeded %ds timeout remaining addons skipped, framework starts anyway.", Owl.Config.InitTimeout)
-			resolve()
-		end)
- 
-		task.spawn(function()
-			for _, addon in ipairs(items) do
-				if timedOut then break end
- 
-				local hook = addon.Hooks.Init
-				local clockBefore = os.clock()
-				local ok: boolean, err: unknown = true, nil
- 
-				if type(hook) == "function" then
-					local api = buildAddonAPI(addon)
-					ok, err = pcall(hook, addon, api)
-				end
- 
-				_addonMetrics[addon.Name] = {
-					InitTime = (os.clock() - clockBefore) * 1000,
-					InitError = if not ok then tostring(err) else nil,
-					Started = ok,
-				}
- 
-				if not ok then
-					AddonLog.warn("Addon %q errored during Init: %s", addon.Name, tostring(err))
-				end
-			end
- 
-			if not timedOut then
-				task.cancel(timeoutThread)
-				resolve()
-			end
-		end)
-	end)
+	_warnedEarly[key] = true
+	Log:Warn("%q uses the %s %q in its OwlInit but %q is not initialized yet. Add it to Dependencies = { %q } so its OwlInit runs first.", _initializing, kind, name, name, name)
 end
 
 -- > // Func : Create Service \\ < --
 
-function Owl.CreateService(config: ServiceConfig): RegisteredService
+function Owl.CreateService<T>(config: T): T & ServiceBase
+	local service = config :: any
+
 	assert(IsServer, "[Owl] CreateService can only be called on the server.")
-	assert(type(config.Name) == "string" and #config.Name > 0, "[Owl] Service must have a non empty name.")
-	assert(not _started and not _registrationLocked, ("[Owl] Cannot create service %q: the registration window has closed (services must be created before Owl.Start() or from an addon's Init hook)."):format(config.Name))
-	assert(not _services[config.Name], ("[Owl] A service named %q is already registered."):format(config.Name))
-	
-	local service: RegisteredService = {
-		Name = config.Name,
-		Dependencies = config.Dependencies or {},
-		Middleware = {
-			Inbound = (config.Middleware and config.Middleware.Inbound) or {},
-			Outbound = (config.Middleware and config.Middleware.Outbound) or {},
-		},
-		Client = config.Client or {},
-		OwlInit = config.OwlInit,
-		OwlStart = config.OwlStart,
-		_comm = nil,
+	assert(type(service) == "table", "[Owl] CreateService expects a table.")
+	assert(type(service.Name) == "string" and #service.Name > 0, "[Owl] Service must have a non empty Name.")
+	assert(_state == "Idle", ("[Owl] Cannot create service %q: services must be created before Owl.Start()."):format(service.Name))
+	assert(not _services[service.Name], ("[Owl] A service named %q is already registered."):format(service.Name))
+	assert(service.Client == nil or type(service.Client) == "table", ("[Owl] Service %q: Client must be a table."):format(service.Name))
+
+	service.Dependencies = normalizeDependencies(service.Name, service.Dependencies)
+	service.Middleware = {
+		Inbound = (service.Middleware and service.Middleware.Inbound) or {},
+		Outbound = (service.Middleware and service.Middleware.Outbound) or {},
 	}
-	
-	for k, v in pairs(config) do
-		if service[k] == nil then
-			service[k] = v
-		end
-	end
-	
-	_services[config.Name] = service
-	Log.info("Service %q registered.", config.Name)
-	fireAddonHook("OnServiceRegistered", service)
-	
+	service.Client = service.Client or {}
+
+	_services[service.Name] = service
+	Log:Info("Service %q registered.", service.Name)
+
 	return service
 end
 
 -- > // Func : Create Controller \\ < --
 
-function Owl.CreateController(config: ControllerConfig): RegisteredController
+function Owl.CreateController<T>(config: T): T & ControllerBase
+	local controller = config :: any
 	assert(IsClient, "[Owl] CreateController can only be called on the client.")
-	assert(type(config.Name) == "string" and #config.Name > 0, "[Owl] Controller must have a non empty name.")
-	assert(not _started and not _registrationLocked, ("[Owl] Cannot create controller %q: the registration window has closed (controllers must be created before Owl.Start() or from an addon's Init hook)."):format(config.Name))
-	assert(not _controllers[config.Name], ("[Owl] A controller named %q is already registered."):format(config.Name))
-	
-	local controller: RegisteredController = {
-		Name = config.Name,
-		Dependencies = config.Dependencies or {},
-		OwlInit = config.OwlInit,
-		OwlStart = config.OwlStart,
-	}
-	
-	for k, v in pairs(config) do
-		if controller[k] == nil then
-			controller[k] = v
-		end
-	end
-	
-	_controllers[config.Name] = controller
-	Log.info("Controller %q registered.", config.Name)
-	fireAddonHook("OnControllerRegistered", controller)
-	
+	assert(type(controller) == "table", "[Owl] CreateController expects a table.")
+	assert(type(controller.Name) == "string" and #controller.Name > 0, "[Owl] Controller must have a non empty Name.")
+	assert(_state == "Idle", ("[Owl] Cannot create controller %q: controllers must be created before Owl.Start()."):format(controller.Name))
+	assert(not _controllers[controller.Name], ("[Owl] A controller named %q is already registered."):format(controller.Name))
+
+	controller.Dependencies = normalizeDependencies(controller.Name, controller.Dependencies)
+
+	_controllers[controller.Name] = controller
+	Log:Info("Controller %q registered.", controller.Name)
+
 	return controller
 end
 
 -- > // Func : Get Service \\ < --
 
-function Owl.GetService(name: string): RegisteredService
-	local entry = _services[name]
-	assert(entry, ("[Owl] Service %q does not exist."):format(name))
-	return entry
+function Owl.GetService(name: string): any
+	local override = _overrides.Service[name]
+
+	if override ~= nil then
+		return override
+	end
+
+	local service = _services[name]
+
+	if service then
+		if IsServer then
+			checkEarlyAccess("service", name)
+		end
+
+		return service
+	end
+
+	if IsClient and (_state == "Idle" or _state == "Starting") then
+		error(("[Owl] Service %q is not reachable yet: on the client, services exist once Owl.Start() has bootstrapped. Use them from OwlInit / OwlStart or after Owl.OnStart()."):format(tostring(name)), 2)
+	end
+
+	unknownItemError("Service", name, _services)
+	return nil
 end
 
 -- > // Func : Get Controller \\ < --
 
-function Owl.GetController(name: string): RegisteredController
+function Owl.GetController(name: string): any
 	assert(IsClient, "[Owl] GetController can only be called on the client.")
+
+	local override = _overrides.Controller[name]
+
+	if override ~= nil then
+		return override
+	end
+
 	local controller = _controllers[name]
-	assert(controller, ("[Owl] Controller %q does not exist."):format(name))
-	return controller
+
+	if controller then
+		checkEarlyAccess("controller", name)
+		return controller
+	end
+
+	unknownItemError("Controller", name, _controllers)
+	return nil
+end
+
+-- > // Func : Set Override (Owl.Test mocks) \\ < --
+
+function Owl._SetOverride(kind: "Service" | "Controller", name: string, value: any)
+	_overrides[kind][name] = value
+end
+
+-- > // Funcs : Remote options \\ < --
+
+local SignalOptionKeys = {
+	Unreliable = true, Args = true, RateLimit = true, Inbound = true, Outbound = true,
+	unreliable = true, inbound = true, outbound = true,
+}
+
+local RemoteOptionKeys = {Args = true, Returns = true, RateLimit = true, Inbound = true, Outbound = true}
+local PropertyOptionKeys = {Inbound = true, Outbound = true, inbound = true, outbound = true}
+
+--
+
+local function checkRemoteOptions(context: string, opts: {[string]: any}, allowed: {[string]: boolean})
+	OwlShared.WarnUnknownKeys(opts, allowed, context, Log)
+	assert(opts.Args == nil or type(opts.Args) == "table", ("[Owl] %s: Args must be a table of schemas."):format(context))
+	assert(opts.Returns == nil or type(opts.Returns) == "table", ("[Owl] %s: Returns must be a table of schemas."):format(context))
+	assert(opts.RateLimit == nil or (type(opts.RateLimit) == "number" and opts.RateLimit > 0) or type(opts.RateLimit) == "table", ("[Owl] %s: RateLimit must be a positive number (calls per second) or RateLimiter options."):format(context))
+end
+
+-- > // Func : Remote (client to server function with options) \\ < --
+
+function Owl.Remote<A..., R...>(fn: (any, Player, A...) -> R..., opts: RemoteOptions?): (any, Player, A...) -> R...
+	assert(type(fn) == "function", "[Owl] Owl.Remote expects a function as first argument.")
+
+	local o = (opts or {}) :: any
+	checkRemoteOptions("Owl.Remote", o, RemoteOptionKeys)
+
+	return ({
+		_owlType = "Function",
+		_fn = fn,
+		_args = o.Args,
+		_returns = o.Returns,
+		_rateLimit = o.RateLimit,
+		_inbound = o.Inbound or {},
+		_outbound = o.Outbound or {},
+	} :: any)
 end
 
 -- > // Func : Create Signal \\ < --
 
-function Owl.CreateSignal(opts: {unreliable: boolean?, inbound: Middleware?, outbound: Middleware?}?)
-	return {
+function Owl.CreateSignal(opts: SignalOptions?): ServerSignal
+	local o = (opts or {}) :: any
+	checkRemoteOptions("Owl.CreateSignal", o, SignalOptionKeys)
+
+	return ({
 		_owlType = "Signal",
-		_unreliable = (opts and opts.unreliable) or false,
-		_inbound = (opts and opts.inbound) or {},
-		_outbound = (opts and opts.outbound) or {},
-	}
+		_unreliable = (o.Unreliable or o.unreliable) == true,
+		_args = o.Args,
+		_rateLimit = o.RateLimit,
+		_inbound = o.Inbound or o.inbound or {},
+		_outbound = o.Outbound or o.outbound or {},
+	} :: any)
 end
 
 -- > // Func : Create Property \\ < --
 
-function Owl.CreateProperty<T>(initialValue: T, opts: {inbound: Middleware?, outbound: Middleware?}?)
-	return {
+function Owl.CreateProperty<T>(initialValue: T, opts: {Inbound: Middleware?, Outbound: Middleware?}?): ServerProperty<T>
+	local o = (opts or {}) :: any
+	OwlShared.WarnUnknownKeys(o, PropertyOptionKeys, "Owl.CreateProperty", Log)
+
+	return ({
 		_owlType = "Property",
 		_initial = initialValue,
-		_inbound = (opts and opts.inbound) or {},
-		_outbound = (opts and opts.outbound) or {},
-	}
+		_inbound = o.Inbound or o.inbound or {},
+		_outbound = o.Outbound or o.outbound or {},
+	} :: any)
+end
+
+-- > // Funcs : Client errors \\ < --
+
+Owl.Errors = OwlError.Codes
+
+--
+
+function Owl.ClientError(code: string, message: string?, data: any?): ClientError
+	return OwlError.new(code, message, data)
+end
+
+--
+
+function Owl.IsClientError(value: any): boolean
+	return OwlError.Is(value)
+end
+
+-- > // Func : Load Folder \\ < --
+
+local function loadFolder(folder: Instance, options: LoadOptions?): {any}
+	local loaded = OwlShared.LoadModules(folder, options, Log)
+	local results = table.create(#loaded)
+
+	for i, entry in ipairs(loaded) do
+		results[i] = entry.Result
+	end
+
+	return results
 end
 
 -- > // Func : Add Services \\ < --
 
-function Owl.AddServices(folder: Folder)
+function Owl.AddServices(folder: Instance, options: LoadOptions?): {any}
 	assert(IsServer, "[Owl] AddServices can only be called on the server.")
-	OwlShared.LoadModules(folder, Log)
+	assert(_state == "Idle", "[Owl] AddServices must be called before Owl.Start().")
+
+	return loadFolder(folder, options)
 end
 
 -- > // Func : Add Controllers \\ < --
 
-function Owl.AddControllers(folder: Folder)
+function Owl.AddControllers(folder: Instance, options: LoadOptions?): {any}
 	assert(IsClient, "[Owl] AddControllers can only be called on the client.")
-	OwlShared.LoadModules(folder, Log)
+	assert(_state == "Idle", "[Owl] AddControllers must be called before Owl.Start().")
+
+	return loadFolder(folder, options)
+end
+
+-- > // Func : Add Components \\ < --
+
+function Owl.AddComponents(folder: Instance, options: LoadOptions?): {any}
+	local results = loadFolder(folder, options)
+
+	if OwlComponent._IsAutoWatch() then
+		OwlComponent.WatchAll(Log)
+	end
+
+	return results
 end
 
 -- > // Func : Spawn Plr \\ < --
 
-function Owl.SpawnPlr(plr: Player)
+function Owl.SpawnPlr(plr: Player, char: Model?, opts: {ResetGui: boolean?, ResetBackpack: boolean?}?)
 	assert(IsServer, "[Owl] SpawnPlr can only be called on the server.")
-	assert(_started, "[Owl] SpawnPlr can only be called after Owl.Start().")
-	
-	local OwlServer = require(script.OwlServer)
-	OwlServer.SpawnPlr(plr)
+	assert(_state == "Started", "[Owl] SpawnPlr can only be called once Owl.Start() has resolved.")
+	;(OwlServer :: any).SpawnPlr(plr, char, opts)
 end
 
--- > // Func : Plr Token \\ < --
+-- > // Funcs : Player sessions \\ < --
 
-function Owl.GetPlrToken(plr)
-    local token = _tokens[plr]
+export type SessionInfo = {
+	Token: string,
+	JoinedAt: number,
+	JobId: string,
+}
 
-	if not token then
-		token = OwlShared.NewToken()
-		_tokens[plr] = token
+--
+
+local function resolvePlayer(plr: Player?, context: string): Player
+	if plr == nil and not IsServer then
+		plr = Players.LocalPlayer
 	end
 
-	return token
+	assert(
+		typeof(plr) == "Instance" and (plr :: Instance):IsA("Player"),
+		("[Owl] %s expects a Player%s. Got: %s"):format(context, if IsServer then "" else " (or nothing for the local player)", typeof(plr))
+	)
+
+	return plr :: Player
 end
 
-function Owl._SetPlrToken(plr, token)
-    _tokens[plr] = token
+--
+
+function Owl.GetSessionInfo(plr: Player?): SessionInfo?
+	local target = resolvePlayer(plr, "GetSessionInfo")
+
+	if IsServer then
+		return (OwlServer :: any).GetSessionInfo(target)
+	end
+
+	return (OwlClient :: any).GetSessionInfo(target)
 end
 
-function Owl._ClearPlrToken(plr: Player)
-	_tokens[plr] = nil
+--
+
+function Owl.GetPlrToken(plr: Player?): string?
+	local info = Owl.GetSessionInfo(plr)
+	return if info then info.Token else nil
+end
+
+--
+
+function Owl.GetPlrByToken(token: string): Player?
+	if IsServer then
+		return (OwlServer :: any).GetPlrByToken(token)
+	end
+
+	return (OwlClient :: any).GetPlrByToken(token)
+end
+
+-- > // Funcs : Player readiness \\ < --
+
+function Owl.IsPlayerReady(plr: Player?): boolean
+	local target = resolvePlayer(plr, "IsPlayerReady")
+
+	if IsServer then
+		return (OwlServer :: any).IsPlayerReady(target)
+	end
+
+	return target:GetAttribute("OwlReady") == true
+end
+
+--
+
+function Owl.WaitForPlayerReady(plr: Player?)
+	local target = resolvePlayer(plr, "WaitForPlayerReady")
+
+	if IsServer then
+		return (OwlServer :: any).WaitForPlayerReady(target)
+	end
+
+	return (OwlClient :: any).WaitForPlayerReady(target)
+end
+
+--
+
+function Owl.AddPlayerWork(plr: Player, work: any)
+	assert(IsServer, "[Owl] AddPlayerWork can only be called on the server.")
+	assert(Promise.is(work), "[Owl] AddPlayerWork expects a Promise.")
+	;(OwlServer :: any).AddPlayerWork(plr, work)
+end
+
+-- > // Func : Wait For Profile \\ < --
+
+function Owl.WaitForProfile(token: string?)
+	assert(IsClient, "[Owl] WaitForProfile is client only. On the server use Owl.Util.Data.Get(plr) / Await(plr).")
+
+	return Promise.new(function(resolve)
+		Owl.Util.Replica.ReplicaOfClassCreated(token or "OwlProfile", function(replica)
+			resolve(replica)
+		end)
+	end)
+end
+
+-- > // Func : Apply Config \\ < --
+
+local function applyConfig(startConfig: StartConfig?)
+	local config = OwlShared.DeepClone(Owl.Config) :: any
+
+	if startConfig ~= nil then
+		assert(type(startConfig) == "table", "[Owl] Owl.Start expects a table (or nothing).")
+		OwlShared.WarnUnknownKeys(startConfig, ConfigKeys, "Owl.Start", Log)
+
+		for key, value in pairs(startConfig :: any) do
+			if key == "Data" or key == "GlobalMiddleware" then
+				assert(type(value) == "table", ("[Owl] Owl.Start: %s must be a table."):format(key))
+
+				for subKey, subValue in pairs(value) do
+					config[key][subKey] = subValue
+				end
+			elseif ConfigKeys[key] then
+				config[key] = value
+			end
+		end
+	end
+
+	Owl.Config = config
 end
 
 -- > // Func : Start \\ < --
 
 function Owl.Start(startConfig: StartConfig?)
-	assert(not _started and not _starting, "[Owl] Owl.Start() has already been called.")
+	assert(_state ~= "Starting" and _state ~= "Started", "[Owl] Owl.Start() has already been called.")
+	assert(_state ~= "Failed", "[Owl] A previous Owl.Start() failed. Call Owl.Destroy() before starting again.")
 
-	local addonsFolder = script:FindFirstChild("Addons")
-	if addonsFolder then
-		OwlShared.LoadModules(addonsFolder, Log)
-	end
+	_state = "Starting"
+	applyConfig(startConfig)
 
-	_starting = true
- 
-	if startConfig then
-		if startConfig.Verbose ~= nil then Owl.Config.Verbose = startConfig.Verbose end
-		if startConfig.InitTimeout ~= nil then Owl.Config.InitTimeout = startConfig.InitTimeout end
-		if startConfig.StartTimeout ~= nil then Owl.Config.StartTimeout = startConfig.StartTimeout end
-		if startConfig.GlobalMiddleware ~= nil then Owl.Config.GlobalMiddleware = startConfig.GlobalMiddleware end
-	end
- 
 	OwlShared.InjectConfig(Owl.Config)
+	OwlProfiler._Configure(Owl.Config.Profiler == true)
+	OwlHooks._Init(Owl)
 
-	local addonRegistry: {[string]: {Dependencies: {string}}} = {}
-	for _, addon in ipairs(_addons) do
-		local deps = table.clone(addon.Dependencies or {})
- 
-		for _, optionalDep in ipairs(addon.OptionalDependencies or {}) do
-			if Owl.GetAddon(optionalDep) then
-				table.insert(deps, optionalDep)
-			end
+	local startedAt = os.clock()
+	local registry: {[string]: any} = if IsServer then _services else _controllers
+
+	return Promise.new(function(resolve)
+		local sorted, sortErr = OwlShared.TopologicalSort(registry)
+
+		if sortErr then
+			error(sortErr, 0)
 		end
- 
-		addonRegistry[addon.Name] = {Dependencies = deps}
-	end
 
-	local sortedAddonNames, addonSortErr = OwlShared.TopologicalSort(addonRegistry)
-	if addonSortErr then
-		_starting = false
-		return Promise.reject(addonSortErr)
-	end
+		_order = sorted
 
-	return runAddonInits(sortedAddonNames):andThen(function()
-		_registrationLocked = true
+		local items = {}
 
-		return Promise.new(function(resolve, reject)
-			local bootstrapPromise: typeof(Promise.resolve())
- 
-			if IsServer then
-			local OwlServer = require(script.OwlServer)
-			OwlServer.Bootstrap(Owl, Owl.Config.GlobalMiddleware)
-			bootstrapPromise = Promise.resolve()
- 
-		elseif IsClient then
-			local OwlClient = require(script.OwlClient)
-			bootstrapPromise = OwlClient.Bootstrap(Owl)
- 
+		for _, name in ipairs(sorted) do
+			table.insert(items, registry[name])
+			getMetrics(name)
+		end
+
+		if IsServer then
+			(OwlServer :: any).Bootstrap(Owl)
 		else
-			bootstrapPromise = Promise.resolve()
+			(OwlClient :: any).Bootstrap(Owl):expect()
 		end
- 
-		bootstrapPromise:andThen(function()
-			fireAddonHook("OnFrameworkStarting")
-			local registry: {[string]: any}
- 
-			if IsServer then
-				registry = (Owl._GetServiceRegistry() :: any) :: {[string]: LifecycleItem}
-			else
-				registry = (Owl._GetControllerRegistry() :: any) :: {[string]: LifecycleItem}
+
+		Log:Info("OwlInit phase (%d item(s))...", #items)
+
+		OwlShared.RunSequential(items, function(item)
+			local metrics = getMetrics(item.Name)
+			metrics.State = "Initializing"
+			_initializing = item.Name
+
+			local slowWarning: thread? = nil
+
+			if Owl.Config.DevWarnings then
+				slowWarning = task.delay(SlowInitWarnAfter, function()
+					Log:Warn("OwlInit of %q is still running after %ds: avoid yielding in OwlInit (DataStores, WaitForChild, HTTP...), do it in OwlStart.", item.Name, SlowInitWarnAfter)
+				end)
 			end
- 
-			local sorted, sortErr = OwlShared.TopologicalSort(registry)
-			if sortErr then
-				reject(sortErr)
-				return
+
+			local memBefore = collectgarbage("count")
+			local clockBefore = os.clock()
+			local ok, err = true, nil
+
+			if type(item.OwlInit) == "function" then
+				ok, err = xpcall(item.OwlInit, debug.traceback, item)
 			end
- 
-			local items: {LifecycleItem} = {}
-			for _, name in ipairs(sorted) do
-				table.insert(items, registry[name])
+
+			if slowWarning then
+				pcall(task.cancel, slowWarning)
 			end
- 
-			Log.info("Starting OwlInit phase (%d items)...", #items)
- 
-			return OwlShared.RunPhase(
-				items,
-				function(item: any)
-					local memBefore = collectgarbage("count")
-					local clockBefore = os.clock()
- 
-					if item.OwlInit then
-						item:OwlInit()
-					end
- 
-					_metrics[item.Name] = {
-						InitTime = (os.clock() - clockBefore) * 1000,
-						MemoryKb = collectgarbage("count") - memBefore,
-					}
-				end,
-				"OwlInit",
-				Owl.Config.InitTimeout,
-				"sequential"
- 
-			):andThen(function()
-				Log.info("Starting OwlStart phase (%d items)...", #items)
- 
-				return OwlShared.RunPhase(
-					items,
-					function(item: any)
-						local clockBefore = os.clock()
- 
-						if item.OwlStart then
-							item:OwlStart()
-						end
- 
-						local metrics = _metrics[item.Name] or {}
-						metrics.StartTime = (os.clock() - clockBefore) * 1000
-						metrics.Started = true
-						_metrics[item.Name] = metrics
-					end,
-					"OwlStart",
-					Owl.Config.StartTimeout,
-					"parallel"
-				)
- 
-			end):andThen(function()
-				_started = true
-				_starting = false
-				
-				table.freeze(Owl.Config)
- 
-				Log.info("Framework started successfully.")
-				print("[Owl] Framework started successfully.")
- 
-				fireAddonHook("OnFrameworkStarted")
-				_onStartSignal:Fire()
-				resolve()
- 
-			end):catch(function(err)
-				_starting = false
-				reject(err)
-			end)
- 
-		end):catch(function(err)
-			_starting = false
-			reject(err)
-		end)
+
+			_initializing = nil
+
+			if not ok then
+				error(err, 0)
+			end
+
+			metrics.InitTime = (os.clock() - clockBefore) * 1000
+			metrics.MemoryKb = math.max(0, collectgarbage("count") - memBefore)
+			metrics.State = "Initialized"
+		end, "OwlInit", Owl.Config.InitTimeout or 30):expect()
+
+		Log:Info("OwlStart phase (%d item(s))...", #items)
+
+		OwlShared.RunSpawned(items, function(item)
+			local metrics = getMetrics(item.Name)
+			metrics.State = "Starting"
+			metrics.Started = true
+
+			local clockBefore = os.clock()
+
+			if type(item.OwlStart) == "function" then
+				item:OwlStart()
+			end
+
+			metrics.StartTime = (os.clock() - clockBefore) * 1000
+			metrics.State = "Started"
+		end, "OwlStart", Owl.Config.StartTimeout or 0, function(item, err)
+			local metrics = getMetrics(item.Name)
+			metrics.State = "Failed"
+			metrics.Error = err
+		end, Log)
+
+		for _, item in ipairs(items) do
+			local metrics = getMetrics(item.Name)
+
+			if metrics.State == "Starting" then
+				metrics.State = "Running"
+			end
+		end
+
+		_state = "Started"
+
+		if IsServer then
+			(OwlServer :: any).StartLifecycle(Owl)
+		else
+			(OwlClient :: any).StartLifecycle(Owl)
+		end
+
+		OwlComponent._SetAutoWatch(true)
+		OwlComponent.WatchAll(Log)
+
+		if Owl.Config.WarnUnknownHooks ~= false then
+			pcall(OwlHooks._ValidateNames)
+		end
+
+		table.freeze(Owl.Config)
+
+		print(("[Owl] v%s started on the %s: %d %s in %.1fms."):format(
+			Owl.Version,
+			if IsServer then "server" else "client",
+			#items,
+			if IsServer then "service(s)" else "controller(s)",
+			(os.clock() - startedAt) * 1000
+		))
+
+		_onStartSignal:Fire()
+
+		if Owl.Config.Tests then
+			task.spawn(OwlTest._RunConfigured, Owl.Config.Tests)
+		end
+
+		resolve()
+	end):catch(function(err)
+		_state = "Failed"
+		return Promise.reject(err)
 	end)
-end)
 end
 
 -- > // Func : On Start \\ < --
 
 function Owl.OnStart()
-	if _started then
+	if _state == "Started" then
 		return Promise.resolve()
 	end
-	
+
 	return Promise.fromEvent(_onStartSignal)
 end
 
--- > // Func : Is Started \\ < --
+-- > // Funcs : State \\ < --
 
 function Owl.IsStarted(): boolean
-	return _started
+	return _state == "Started"
+end
+
+--
+
+function Owl.GetState(): FrameworkState
+	return _state
 end
 
 -- > // Func : Destroy \\ < --
 
 function Owl.Destroy()
-	if not _started then return end
+	if _state == "Idle" then
+		return
+	end
 
-	fireAddonHook("OnFrameworkDestroying")
-	Owl.Util.Scheduler._Destroy()
-	
-	for _, service in pairs(_services) do
-		if type(service.OwlDestroy) == "function" then
-			pcall(service.OwlDestroy, service)
-		end
- 
-		if service._trove then
-			service._trove:Destroy()
+	local registry: {[string]: any} = if IsServer then _services else _controllers
+
+	for i = #_order, 1, -1 do
+		local item = registry[_order[i]]
+
+		if item then
+			if type(item.OwlDestroy) == "function" then
+				local ok, err = xpcall(item.OwlDestroy, debug.traceback, item)
+
+				if not ok then
+					Log:Warn("Error in OwlDestroy of %q:\n%s", item.Name, OwlShared.Hint(tostring(err), "OwlDestroy"))
+				end
+			end
+
+			if item._trove then
+				item._trove:Destroy()
+			end
 		end
 	end
-	
+
+	OwlComponent._SetAutoWatch(false)
+	OwlComponent._StopAll()
+	OwlScheduler._Destroy()
+	OwlProfiler._Destroy()
+	OwlHooks._Destroy()
+
 	if IsServer then
-		local ok, OwlServer = pcall(require, script.OwlServer)
-		
-		if ok then
-			OwlServer.Destroy()
-		end
-		
-	elseif IsClient then
-		local ok, OwlClient = pcall(require, script.OwlClient)
-		
-		if ok then
-			OwlClient.Destroy()
-		end
- 
-		if Owl.Util.Action then
-			Owl.Util.Action._DestroyAll()
-		end
+		(OwlServer :: any).Destroy()
+		Owl.Util.Data._Destroy()
+	else
+		(OwlClient :: any).Destroy()
+		Owl.Util.Action._DestroyAll()
 	end
-	
+
+	Owl.Util.Flags._Destroy()
 	OwlShared.Destroy()
-	
+
 	table.clear(_services)
 	table.clear(_controllers)
-	table.clear(_tokens)
-	table.clear(_addons)
-	table.clear(_addonMetrics)
-
-	for _, trove in pairs(_addonTroves) do
-		trove:Destroy()
-	end
-
-	table.clear(_addonTroves)
 	table.clear(_metrics)
-	
+	table.clear(_order)
+	table.clear(_overrides.Service)
+	table.clear(_overrides.Controller)
+	table.clear(_warnedEarly)
+
 	_onStartSignal:Destroy()
 	_onStartSignal = Signal.new()
-	
-	_started = false
-	_starting = false
+
+	Owl.Config = OwlShared.DeepClone(DefaultConfig)
+	_state = "Idle"
 end
 
 -- > // Func : Inject Client Proxy \\ < --
@@ -880,7 +1079,7 @@ end
 function Owl._InjectClientServiceProxy(name: string, proxy: ServiceProxy)
 	assert(IsClient, "[Owl] _InjectClientServiceProxy can only be called on the client.")
 	assert(not _services[name], ("[Owl] Service proxy %q already injected."):format(name))
-	_services[name] = (proxy :: any) :: RegisteredService
+	_services[name] = proxy
 end
 
 -- > // Funcs : Registries \\ < --
@@ -896,73 +1095,71 @@ function Owl._GetControllerRegistry(): {[string]: RegisteredController}
 	return _controllers
 end
 
--- > // [Reflection] Variables \\ < --
+--
+
+function Owl._GetInitOrder(): {string}
+	return _order
+end
+
+-- > // [Reflection] \\ < --
 
 Owl.Reflection = {}
 
 --
 
-local ServiceHookNames = {
-	"OwlInit", "OwlStart", "OwlDestroy", 
-	"OwlOnPlayerAdded", "OwlOnPlayerRemoving",
-	"OwlOnCharacterAdded", "OwlOnCharacterRemoving",
-	"OwlOnSpawnReady",
-}
+local function sortedKeys(tbl: {[string]: any}): {string}
+	local keys = {}
 
-local ControllerHookNames = {
-	"OwlInit", "OwlStart", "OwlDestroy",
-	"OwlOnCharacterAdded", "OwlOnCharacterRemoving",
-	"OwlOnPlayerCharacterReady", "OwlOnLocalPlayerReady", "OwlOnPlayerLeft",
-}
+	for key in pairs(tbl) do
+		table.insert(keys, key)
+	end
+
+	table.sort(keys)
+	return keys
+end
+
+--
+
+local function presentHooks(item: any, hookNames: {string}): {string}
+	local hooks = {}
+
+	for _, hookName in ipairs(hookNames) do
+		if type(item[hookName]) == "function" then
+			table.insert(hooks, hookName)
+		end
+	end
+
+	return hooks
+end
 
 -- > // [Reflection] Func : Get Services \\ < --
 
 function Owl.Reflection.GetServices(): {string}
 	assert(IsServer, "[Owl] Reflection.GetServices can only be called on the server.")
- 
-	local names = {}
-	for name in pairs(_services) do
-		table.insert(names, name)
-	end
- 
-	table.sort(names)
-	return names
+	return sortedKeys(_services)
 end
 
 -- > // [Reflection] Func : Get Service Info \\ < --
 
 function Owl.Reflection.GetServiceInfo(name: string): ServiceInfo?
 	assert(IsServer, "[Owl] Reflection.GetServiceInfo can only be called on the server.")
- 
+
 	local service = _services[name]
 	if not service then return nil end
- 
-	local hooks = {}
-	for _, hookName in ipairs(ServiceHookNames) do
-		if type(service[hookName]) == "function" then
-			table.insert(hooks, hookName)
-		end
-	end
- 
-	local remotes = {}
-	if type(service.Client) == "table" then
-		for key in pairs(service.Client) do
-			table.insert(remotes, key)
-		end
-		table.sort(remotes)
-	end
- 
-	local metrics = _metrics[name]
- 
+
+	local metrics = getMetrics(name)
+
 	return {
 		Name = service.Name,
 		Dependencies = service.Dependencies,
-		Started = (metrics and metrics.Started) or false,
-		InitTime = metrics and metrics.InitTime,
-		StartTime = metrics and metrics.StartTime,
-		Hooks = hooks,
-		ClientRemotes = remotes,
-		Memory = metrics and metrics.MemoryKb,
+		State = metrics.State,
+		Started = metrics.Started,
+		InitTime = metrics.InitTime,
+		StartTime = metrics.StartTime,
+		Hooks = presentHooks(service, ServiceHookNames),
+		ClientRemotes = if type(service.Client) == "table" then sortedKeys(service.Client) else {},
+		Memory = metrics.MemoryKb,
+		Error = metrics.Error,
 		Version = service.Version or "1.0.0",
 	}
 end
@@ -971,41 +1168,29 @@ end
 
 function Owl.Reflection.GetControllers(): {string}
 	assert(IsClient, "[Owl] Reflection.GetControllers can only be called on the client.")
- 
-	local names = {}
-	for name in pairs(_controllers) do
-		table.insert(names, name)
-	end
- 
-	table.sort(names)
-	return names
+	return sortedKeys(_controllers)
 end
 
 -- > // [Reflection] Func : Get Controller Info \\ < --
 
 function Owl.Reflection.GetControllerInfo(name: string): ControllerInfo?
 	assert(IsClient, "[Owl] Reflection.GetControllerInfo can only be called on the client.")
- 
+
 	local controller = _controllers[name]
 	if not controller then return nil end
- 
-	local hooks = {}
-	for _, hookName in ipairs(ControllerHookNames) do
-		if type(controller[hookName]) == "function" then
-			table.insert(hooks, hookName)
-		end
-	end
- 
-	local metrics = _metrics[name]
- 
+
+	local metrics = getMetrics(name)
+
 	return {
 		Name = controller.Name,
-		Dependencies = controller.Dependencies or {},
-		Started = (metrics and metrics.Started) or false,
-		InitTime = metrics and metrics.InitTime,
-		StartTime = metrics and metrics.StartTime,
-		Hooks = hooks,
-		Memory = metrics and metrics.MemoryKb,
+		Dependencies = controller.Dependencies,
+		State = metrics.State,
+		Started = metrics.Started,
+		InitTime = metrics.InitTime,
+		StartTime = metrics.StartTime,
+		Hooks = presentHooks(controller, ControllerHookNames),
+		Memory = metrics.MemoryKb,
+		Error = metrics.Error,
 		Version = controller.Version or "1.0.0",
 	}
 end
@@ -1013,51 +1198,38 @@ end
 -- > // [Reflection] Func : Get Components \\ < --
 
 function Owl.Reflection.GetComponents(): {string}
-	local registry = Owl.Util.Component._GetRegistry()
-	local tags: {string} = {}
- 
-	for componentClass in pairs(registry) do
-		local tag = (componentClass :: any)._tag
- 
-		if type(tag) == "string" then
-			table.insert(tags, tag)
+	local seen: {[string]: boolean} = {}
+
+	for componentClass in pairs(OwlComponent._GetRegistry()) do
+		local class = componentClass :: any
+
+		if class._allowed and type(class._tag) == "string" then
+			seen[class._tag] = true
 		end
 	end
- 
-	table.sort(tags)
-	return tags
+
+	return sortedKeys(seen)
 end
 
 -- > // [Reflection] Func : Get Actions \\ < --
 
 function Owl.Reflection.GetActions(): {string}
 	local Action = Owl.Util.Action
- 
-	if not Action then
-		return {}
-	end
- 
-	local registry = Action._GetRegistry()
-	local names: {string} = {}
- 
-	for actionMapName in pairs(registry) do
-		table.insert(names, actionMapName)
-	end
- 
-	table.sort(names)
-	return names
+	if not Action then return {} end
+
+	return sortedKeys(Action._GetRegistry())
 end
 
 -- > // [Reflection] Func : Collect Remotes \\ < --
 
 local function collectRemotesByKind(kind: "Signal" | "Property"): {string}
-	assert(IsServer, "[Owl] Reflection remote introspection (GetSignals/GetProperties) is only available on the server, the source of truth for remote kinds.")
- 
+	assert(IsServer, "[Owl] Reflection.GetSignals / GetProperties are only available on the server.")
+
 	local result = {}
- 
+
 	for serviceName, service in pairs(_services) do
 		local kinds = service._remoteKinds
- 
+
 		if kinds then
 			for key, remoteKind in pairs(kinds) do
 				if remoteKind == kind then
@@ -1066,59 +1238,24 @@ local function collectRemotesByKind(kind: "Signal" | "Property"): {string}
 			end
 		end
 	end
- 
+
 	table.sort(result)
 	return result
 end
 
--- > // [Reflection] Func : Get Signals \\ < --
+-- > // [Reflection] Funcs : Signals / Properties \\ < --
 
 function Owl.Reflection.GetSignals(): {string}
 	return collectRemotesByKind("Signal")
 end
 
--- > // [Reflection] Func : Get Properties \\ < --
+--
 
 function Owl.Reflection.GetProperties(): {string}
 	return collectRemotesByKind("Property")
 end
 
--- > // [Reflection] Func : Get Addons \\ < --
-
-function Owl.Reflection.GetAddons(): {string}
-	local names = {}
-
-	for _, addon in ipairs(_addons) do
-		table.insert(names, addon.Name)
-	end
-
-	table.sort(names)
-	return names
-end
-
--- > // Func : Get Addon info \\ < --
-
-function Owl.Reflection.GetAddonInfo(name: string): AddonInfo?
-	local addon = Owl.GetAddon(name)
-	if not addon then return nil end
- 
-	local metrics = _addonMetrics[name]
- 
-	return {
-		Name = addon.Name,
-		Version = addon.Version or "1.0.0",
-		Author = addon.Author or "Unknown",
-		Description = addon.Description or "",
-		Dependencies = addon.Dependencies or {},
-		OptionalDependencies = addon.OptionalDependencies or {},
-		Provides = addon.Provides,
-		Started = (metrics and metrics.Started) or false,
-		InitTime = metrics and metrics.InitTime,
-		InitError = metrics and metrics.InitError,
-	}
-end
-
--- > // [Metrics] Variables \\ < --
+-- > // [Metrics] \\ < --
 
 Owl.Metrics = {}
 
@@ -1127,68 +1264,74 @@ Owl.Metrics = {}
 function Owl.Metrics.GetSummary(): MetricsSummary
 	local serviceCount, servicesStarted = 0, 0
 	local controllerCount, controllersStarted = 0, 0
+	local failed = 0
 	local initSum, initCount = 0, 0
 	local startSum, startCount = 0, 0
 	local signals, properties = 0, 0
- 
+
+	local function accumulate(name: string): boolean
+		local m = _metrics[name]
+		if not m then return false end
+
+		if m.State == "Failed" then failed += 1 end
+		if m.InitTime then initSum += m.InitTime; initCount += 1 end
+		if m.StartTime then startSum += m.StartTime; startCount += 1 end
+
+		return m.Started and m.State ~= "Failed"
+	end
+
 	if IsServer then
 		for name, service in pairs(_services) do
 			serviceCount += 1
- 
+
 			local kinds = service._remoteKinds
 			if kinds then
 				for _, kind in pairs(kinds) do
-					if kind == "Signal" then signals += 1
-					elseif kind == "Property" then properties += 1 end
+					if kind == "Signal" then
+						signals += 1
+					elseif kind == "Property" then
+						properties += 1
+					end
 				end
 			end
- 
-			local m = _metrics[name]
-			if m then
-				if m.Started then servicesStarted += 1 end
-				if m.InitTime then initSum += m.InitTime; initCount += 1 end
-				if m.StartTime then startSum += m.StartTime; startCount += 1 end
-			end
+
+			if accumulate(name) then servicesStarted += 1 end
 		end
-	end
- 
-	if IsClient then
+	else
 		for name in pairs(_controllers) do
 			controllerCount += 1
- 
-			local m = _metrics[name]
-			if m then
-				if m.Started then controllersStarted += 1 end
-				if m.InitTime then initSum += m.InitTime; initCount += 1 end
-				if m.StartTime then startSum += m.StartTime; startCount += 1 end
+			if accumulate(name) then controllersStarted += 1 end
+		end
+	end
+
+	local componentClasses, componentInstances = 0, 0
+
+	for componentClass, instances in pairs(OwlComponent._GetRegistry()) do
+		if (componentClass :: any)._allowed then
+			componentClasses += 1
+
+			for _ in pairs(instances) do
+				componentInstances += 1
 			end
 		end
 	end
- 
-	local componentClasses, componentInstances = 0, 0
-	for _, instances in pairs(Owl.Util.Component._GetRegistry()) do
-		componentClasses += 1
 
-		for _ in pairs(instances) do
-			componentInstances += 1
-		end
-	end
- 
 	local actionsCount = 0
-	local Action = Owl.Util.Action
-	if Action then
-		for _ in pairs(Action._GetRegistry()) do
+
+	if Owl.Util.Action then
+		for _ in pairs(Owl.Util.Action._GetRegistry()) do
 			actionsCount += 1
 		end
 	end
- 
-	local schedulerStats = Owl.Util.Scheduler:GetStats()
- 
+
+	local schedulerStats = OwlScheduler:GetStats()
+
 	return {
 		Services = serviceCount,
 		ServicesStarted = servicesStarted,
 		Controllers = controllerCount,
 		ControllersStarted = controllersStarted,
+		Failed = failed,
 		ComponentClasses = componentClasses,
 		ComponentInstances = componentInstances,
 		Signals = signals,
@@ -1206,27 +1349,31 @@ end
 
 function Owl.Metrics.GetServiceMetrics(name: string): ServiceMetrics?
 	assert(IsServer, "[Owl] Metrics.GetServiceMetrics can only be called on the server.")
- 
+
 	local service = _services[name]
 	if not service then return nil end
- 
+
 	local signals, properties, functions = 0, 0, 0
-	local kinds = service._remoteKinds
- 
-	if kinds then
-		for _, kind in pairs(kinds) do
-			if kind == "Signal" then signals += 1
-			elseif kind == "Property" then properties += 1
-			elseif kind == "Function" then functions += 1 end
+
+	if service._remoteKinds then
+		for _, kind in pairs(service._remoteKinds) do
+			if kind == "Signal" then
+				signals += 1
+			elseif kind == "Property" then
+				properties += 1
+			elseif kind == "Function" then
+				functions += 1
+			end
 		end
 	end
- 
-	local m = _metrics[name]
- 
+
+	local m = getMetrics(name)
+
 	return {
-		Init = m and m.InitTime,
-		Start = m and m.StartTime,
-		Memory = m and m.MemoryKb,
+		State = m.State,
+		Init = m.InitTime,
+		Start = m.StartTime,
+		Memory = m.MemoryKb,
 		Signals = signals,
 		Properties = properties,
 		Functions = functions,
@@ -1237,16 +1384,16 @@ end
 
 function Owl.Metrics.GetControllerMetrics(name: string): ControllerMetrics?
 	assert(IsClient, "[Owl] Metrics.GetControllerMetrics can only be called on the client.")
- 
-	local controller = _controllers[name]
-	if not controller then return nil end
- 
-	local m = _metrics[name]
- 
+
+	if not _controllers[name] then return nil end
+
+	local m = getMetrics(name)
+
 	return {
-		Init = m and m.InitTime,
-		Start = m and m.StartTime,
-		Memory = m and m.MemoryKb,
+		State = m.State,
+		Init = m.InitTime,
+		Start = m.StartTime,
+		Memory = m.MemoryKb,
 	}
 end
 
