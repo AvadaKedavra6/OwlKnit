@@ -588,7 +588,7 @@ function Owl.GetController(name: string): any
 	return nil
 end
 
--- > // Func : Set Override (Owl.Test mocks) \\ < --
+-- > // Func : Set Override \\ < --
 
 function Owl._SetOverride(kind: "Service" | "Controller", name: string, value: any)
 	_overrides[kind][name] = value
@@ -613,7 +613,7 @@ local function checkRemoteOptions(context: string, opts: {[string]: any}, allowe
 	assert(opts.RateLimit == nil or (type(opts.RateLimit) == "number" and opts.RateLimit > 0) or type(opts.RateLimit) == "table", ("[Owl] %s: RateLimit must be a positive number (calls per second) or RateLimiter options."):format(context))
 end
 
--- > // Func : Remote (client to server function with options) \\ < --
+-- > // Func : Remote \\ < --
 
 function Owl.Remote<A..., R...>(fn: (any, Player, A...) -> R..., opts: RemoteOptions?): (any, Player, A...) -> R...
 	assert(type(fn) == "function", "[Owl] Owl.Remote expects a function as first argument.")
