@@ -18,6 +18,12 @@ and a Component system that doesn't get in your way.
 
 ---
 
+## (NEW) VSCode Extension
+
+For install it, you can go [there](https://github.com/AvadaKedavra6/owlknit-snippets)
+
+---
+
 ## Why OwlKnit?
 
 Without a framework, a Roblox game ends up as dozens of scripts, `RemoteEvent` instances created by hand and `WaitForChild` everywhere. OwlKnit gives your code a clear shape:
