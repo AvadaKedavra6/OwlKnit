@@ -69,6 +69,7 @@ export type StartConfig = {
 	Verbose: boolean?,
 	InitTimeout: number?,
 	StartTimeout: number?,
+	ReadyTimeout: number?,
 	GlobalMiddleware: GlobalMiddleware?,
 	SafePayloads: boolean?,
 	Data: DataConfig?,
@@ -99,6 +100,7 @@ export type ServiceConfig = {
 	OwlOnPlayerAdded: ((self: any, plr: Player) -> ())?,
 	OwlOnPlayerReady: ((self: any, plr: Player) -> ())?,
 	OwlOnPlayerRemoving: ((self: any, plr: Player) -> ())?,
+	OwlOnPlayerReadyTimeout: ((self: any, plr: Player, seconds: number) -> ())?,
 	OwlOnCharacterAdded: ((self: any, plr: Player, char: Model) -> ())?,
 	OwlOnCharacterRemoving: ((self: any, plr: Player, char: Model) -> ())?,
 	OwlOnSpawnReady: ((self: any, plr: Player, char: Model) -> ())?,
@@ -307,6 +309,7 @@ local DefaultConfig: StartConfig = {
 	Verbose = false,
 	InitTimeout = 30,
 	StartTimeout = 0,
+	ReadyTimeout = 60,
 	GlobalMiddleware = {
 		Inbound = {},
 		Outbound = {},
@@ -332,6 +335,7 @@ local ConfigKeys = {
 	Verbose = true,
 	InitTimeout = true,
 	StartTimeout = true,
+	ReadyTimeout = true,
 	GlobalMiddleware = true,
 	SafePayloads = true,
 	Data = true,
@@ -349,7 +353,7 @@ local ServiceHookNames = {
 	"OwlInit", "OwlStart", "OwlDestroy",
 	"OwlOnPlayerAdded", "OwlOnPlayerReady", "OwlOnPlayerRemoving",
 	"OwlOnCharacterAdded", "OwlOnCharacterRemoving",
-	"OwlOnSpawnReady", "OwlOnProfileLoaded",
+	"OwlOnSpawnReady", "OwlOnProfileLoaded", "OwlOnPlayerReadyTimeout",
 }
 
 local ControllerHookNames = {
@@ -365,6 +369,7 @@ local _services: {[string]: RegisteredService} = {}
 local _controllers: {[string]: RegisteredController} = {}
 local _metrics: {[string]: ItemMetrics} = {}
 local _order: {string} = {}
+local _loadRoots: {Instance} = {}
 local _onStartSignal = Signal.new()
 local _overrides: {Service: {[string]: any}, Controller: {[string]: any}} = {Service = {}, Controller = {}}
 local _initializing: string? = nil
@@ -375,7 +380,7 @@ local SlowInitWarnAfter = 2
 
 local Owl = {}
 
-Owl.Version = "1.2.0"
+Owl.Version = "1.2.1"
 Owl.Config = OwlShared.DeepClone(DefaultConfig) :: StartConfig
 
 Owl.Util = {
@@ -681,6 +686,10 @@ end
 -- > // Func : Load Folder \\ < --
 
 local function loadFolder(folder: Instance, options: LoadOptions?): {any}
+	if not table.find(_loadRoots, folder) then
+		table.insert(_loadRoots, folder)
+	end
+
 	local loaded = OwlShared.LoadModules(folder, options, Log)
 	local results = table.create(#loaded)
 
@@ -850,12 +859,65 @@ local function applyConfig(startConfig: StartConfig?)
 	Owl.Config = config
 end
 
+-- > // Funcs : Require Missing Dependencies \\ < --
+
+local function findNestedModule(name: string): ModuleScript?
+	for _, root in ipairs(_loadRoots) do
+		for _, descendant in ipairs(root:GetDescendants()) do
+			if descendant:IsA("ModuleScript") and descendant.Name == name then
+				return descendant
+			end
+		end
+	end
+
+	return nil
+end
+
+--
+
+local function requireMissingDependencies(registry: {[string]: any})
+	local tried: {[string]: boolean} = {}
+
+	while true do
+		local missing: {string} = {}
+
+		for _, item in pairs(registry) do
+			for _, dependency in ipairs(item.Dependencies or {}) do
+				if registry[dependency] == nil and not tried[dependency] and not table.find(missing, dependency) then
+					table.insert(missing, dependency)
+				end
+			end
+		end
+
+		if #missing == 0 then
+			return
+		end
+
+		for _, name in ipairs(missing) do
+			tried[name] = true
+
+			local module = findNestedModule(name)
+
+			if module then
+				local ok, err = pcall(require, module)
+
+				if ok then
+					Log:Info("Loaded %q from %q because another module depends on it.", name, module:GetFullName())
+				else
+					Log:Warn("%q is a dependency but its module failed to load: %s", name, OwlShared.Hint(tostring(err), "Require"))
+				end
+			end
+		end
+	end
+end
+
 -- > // Func : Start \\ < --
 
 function Owl.Start(startConfig: StartConfig?)
 	assert(_state ~= "Starting" and _state ~= "Started", "[Owl] Owl.Start() has already been called.")
 	assert(_state ~= "Failed", "[Owl] A previous Owl.Start() failed. Call Owl.Destroy() before starting again.")
 
+	requireMissingDependencies(if IsServer then _services else _controllers)
 	_state = "Starting"
 	applyConfig(startConfig)
 
@@ -1066,6 +1128,7 @@ function Owl.Destroy()
 	table.clear(_overrides.Service)
 	table.clear(_overrides.Controller)
 	table.clear(_warnedEarly)
+	table.clear(_loadRoots)
 
 	_onStartSignal:Destroy()
 	_onStartSignal = Signal.new()

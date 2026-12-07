@@ -381,6 +381,10 @@ function OwlShared.CollectModules(root: Instance, options: LoadOptions?): ({Modu
 			if child:IsA("ModuleScript") then
 				table.insert(found, child)
 
+				if deep then
+					visit(child)
+				end
+
 			elseif entrypoint ~= nil then
 				local main = child:FindFirstChild(entrypoint)
 
@@ -493,7 +497,7 @@ function OwlShared.TopologicalSort(registry: {[string]: {Dependencies: {string}?
 		for _, dep in ipairs(registry[name].Dependencies or {}) do
 			if registry[dep] == nil then
 				local suggestion = OwlShared.ClosestMatch(dep, names)
-				local hint = if suggestion then (" Did you mean %q ?"):format(suggestion) else " Is its module loaded ?"
+				local hint = if suggestion then (" Did you mean %q ?"):format(suggestion) else " Is its module loaded ? AddServices and AddControllers only load the direct children of the folder, pass { Deep = true } to also load sub folders and nested modules."
 
 				return ("[Owl] %q depends on %q, which does not exist.%s"):format(name, dep, hint)
 			end

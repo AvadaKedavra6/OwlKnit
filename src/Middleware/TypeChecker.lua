@@ -286,7 +286,8 @@ local function resolveToken(token: string, spec: string): CheckFn
 	local suggestion = OwlShared.ClosestMatch(token, AllNames, if #token <= 5 then 1 else 2)
 
 	if suggestion and suggestion ~= token then
-		error(("[Owl - TypeChecker] Unknown type %q in %q. Did you mean %q ?"):format(token, spec, suggestion), 0)
+		local where = if spec ~= token then (" in %q"):format(spec) else ""
+		error(("[Owl - TypeChecker] Unknown type %q%s. Did you mean %q ?"):format(token, where, suggestion), 0)
 	end
 
 	return function(v)
@@ -770,7 +771,13 @@ local function compileList(schemas: {Schema}, context: string): {Checker}
 	local checks: {Checker} = {}
 
 	for i = 1, #schemas do
-		checks[i] = compile(schemas[i])
+		local ok, result = pcall(compile, schemas[i])
+
+		if not ok then
+			error(("%s\n  > %s, schema #%d"):format(tostring(result), context, i), 0)
+		end
+
+		checks[i] = result
 	end
 
 	return checks
@@ -779,8 +786,8 @@ end
 --
 
 function TypeChecker.compileArgs(schemas: {Schema}, opts: ArgsOptions?): Middleware
-	local checks = compileList(schemas, "compileArgs")
 	local label = (opts and opts.Label) or "a remote"
+	local checks = compileList(schemas, ("Args of %s"):format(label))
 	local allowExtra = opts ~= nil and opts.AllowExtra == true
 	local count = #checks
 
@@ -829,8 +836,8 @@ end
 --
 
 function TypeChecker.compileReturns(schemas: {Schema}, opts: ArgsOptions?): Middleware
-	local checks = compileList(schemas, "compileReturns")
 	local label = (opts and opts.Label) or "a remote"
+	local checks = compileList(schemas, ("Returns of %s"):format(label))
 	local allowExtra = opts ~= nil and opts.AllowExtra == true
 	local count = #checks
 

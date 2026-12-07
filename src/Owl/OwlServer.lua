@@ -37,7 +37,6 @@ local ServerComm = Comm.ServerComm
 local CommParent = script.Parent.Parent
 local CommFolderName = "Comm"
 local InternalNamespace = "__OwlInternal"
-local ReadyWarnAfter = 60
 local StartWaitTimeout = 30
 
 --
@@ -47,7 +46,7 @@ local InternalPayload = OwlError.Serialize(OwlError.new(OwlError.Codes.Internal,
 
 local PlayerHooks = {
 	"OwlOnPlayerAdded", "OwlOnPlayerReady", "OwlOnPlayerRemoving",
-	"OwlOnCharacterAdded", "OwlOnCharacterRemoving", "OwlOnSpawnReady",
+	"OwlOnCharacterAdded", "OwlOnCharacterRemoving", "OwlOnSpawnReady", "OwlOnPlayerReadyTimeout",
 }
 
 --
@@ -226,9 +225,12 @@ local function evaluateReady(plr: Player, entry: PlayerEntry, alreadyCounted: nu
 	table.insert(work, entry.ClientReady)
 
 	if alreadyCounted == nil then
-		task.delay(ReadyWarnAfter, function()
+		local timeout = _owl.Config.ReadyTimeout or 60
+
+		task.delay(timeout, function()
 			if _entries[plr] == entry and entry.ReadyState == "Waiting" and plr.Parent then
-				Log:Warn("%s is still not ready after %ds (client not started yet or a player task still running).", plr.Name, ReadyWarnAfter)
+				Log:Warn("%s is still not ready after %ds (client not started yet or a player task still running).", plr.Name, timeout)
+				dispatch("OwlOnPlayerReadyTimeout", plr, timeout)
 			end
 		end)
 	end

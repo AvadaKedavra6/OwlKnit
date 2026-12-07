@@ -40,6 +40,7 @@ local Reserved: {[string]: boolean} = {
 	OwlOnPlayerReady = true,
 	OwlOnPlayerRemoving = true,
 	OwlOnPlayerLeft = true,
+	OwlOnPlayerReadyTimeout = true,
 	OwlOnCharacterAdded = true,
 	OwlOnCharacterRemoving = true,
 	OwlOnPlayerCharacterReady = true,
@@ -56,6 +57,7 @@ local ServerOnly = {
 	OwlOnPlayerRemoving = true,
 	OwlOnSpawnReady = true,
 	OwlOnProfileLoaded = true,
+	OwlOnPlayerReadyTimeout = true,
 }
 
 local ClientOnly = {
