@@ -1,0 +1,65 @@
+name: Showcase
+description: Leave a review of OwlKnit and add your game to the website
+title: "[SHOWCASE] "
+labels: ["showcase"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for using OwlKnit ! What you write here goes on the [Reviews](https://owlknit-docs.vercel.app/reviews) and [Games](https://owlknit-docs.vercel.app/games) pages of the website.
+        Your avatar and name are taken from your Roblox profile and your game's thumbnail and visits come from Roblox too.
+
+  - type: input
+    id: profile
+    attributes:
+      label: Roblox profile
+      description: The link to your profile, so we can show your avatar and name.
+      placeholder: https://www.roblox.com/users/123456789/profile (or your @robloxname)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: rating
+    attributes:
+      label: Rating
+      description: How much do you like OwlKnit ?
+      options:
+        - ★★★★★ (5)
+        - ★★★★☆ (4)
+        - ★★★☆☆ (3)
+        - ★★☆☆☆ (2)
+        - ★☆☆☆☆ (1)
+    validations:
+      required: true
+
+  - type: textarea
+    id: review
+    attributes:
+      label: Your review
+      description: A few sentences about your experience. What you liked, what saved you time, what could be better.
+      placeholder: I moved my game from Knit to OwlKnit and...
+    validations:
+      required: true
+
+  - type: input
+    id: game
+    attributes:
+      label: Your game (optional)
+      description: The link to a game that uses OwlKnit, if you want it listed on the Games page.
+      placeholder: https://www.roblox.com/games/123456789/My-Game
+
+  - type: textarea
+    id: usage
+    attributes:
+      label: What OwlKnit does in your game (optional)
+      description: One short line shown under your game, like "Combat, data and shops".
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: consent
+    attributes:
+      label: Permission
+      options:
+        - label: I agree that my Roblox avatar, name, review and game can be shown on the OwlKnit website.
+          required: true
